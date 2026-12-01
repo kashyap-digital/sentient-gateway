@@ -1,5 +1,5 @@
 import { PROVIDER_META } from './config.js';
-import { isSlotResting, getSlotReqToday, getQuotaSnapshot, getKeyRpmLimit, setKeyRpmLimit, predictKeyExhaustion, getPredictedExhaustions, getUsageAnalytics, getProviderHealthReport, checkExhaustionAlerts, getAlertHistory, recordAnalytics, getAnalyticsHistory, setProviderBudget, recordBudgetUsage, getBudgetStatus, shouldDowngradeModel, setGlobalDailyBudget, getBudgetAlerts } from './quota.js';
+import { isSlotResting, getSlotReqToday, getQuotaSnapshot, getKeyRpmLimit, setKeyRpmLimit, predictKeyExhaustion, getPredictedExhaustions, getUsageAnalytics, getProviderHealthReport, checkExhaustionAlerts, getAlertHistory, recordAnalytics, getAnalyticsHistory, setProviderBudget, recordBudgetUsage, getBudgetStatus, shouldDowngradeModel, setGlobalDailyBudget, getBudgetAlerts , kvWriteMaybe, noteKvRead } from './quota.js';
 
 const cooldowns = new Map();
 const rrCursor = new Map();
@@ -61,12 +61,13 @@ let abTestConfig = {
   tests: {} // "testId" -> { group, variants: [{ model, weight }], startedAt, metrics: {} }
 };
 let kvLoadedAt = 0;
-const KV_REFRESH_MS = 60_000;
+const KV_REFRESH_MS = 300_000; // PHASE 9: was 60s — KV free tier is 100k reads/day
 
 export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
+    noteKvRead(5);
     const [catRaw, keysRaw, deadRaw, telRaw, tokRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
@@ -359,10 +360,10 @@ export function recordTelemetry(env, ctx, { group = 'unknown', ok, cacheHit = fa
   }
   telemetry.byGroup[group] = g;
 
-  if (env?.GATEWAY_KV && Date.now() - lastTelemetryFlushAt > 30_000) {
+  // PHASE 9: coalesced write with a 2-minute interval and duplicate detection.
+  if (env?.GATEWAY_KV && Date.now() - lastTelemetryFlushAt > 120_000) {
     lastTelemetryFlushAt = Date.now();
-    const p = env.GATEWAY_KV.put('telemetry:v1', JSON.stringify(telemetry)).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(p);
+    kvWriteMaybe(env, 'telemetry:v1', telemetry);
   }
 }
 

@@ -58,6 +58,7 @@ import {
   getAlertHistory,
   recordAnalytics,
   getAnalyticsHistory,
+  getKvUsage,
   setProviderBudget,
   recordBudgetUsage,
   getBudgetStatus,
@@ -1110,6 +1111,10 @@ export default {
           }
           return jsonResponse({ error: { message: 'Unknown action' } }, 400);
         }
+      }
+      // PHASE 9: KV usage — Cloudflare free tier is 100k reads / 1k writes per day.
+      if (request.method === 'GET' && path === '/v1/admin/kv-usage') {
+        return jsonResponse({ ok: true, kv: getKvUsage() });
       }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.

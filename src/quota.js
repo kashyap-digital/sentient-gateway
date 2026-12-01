@@ -61,6 +61,88 @@ let quotaState = {
 
 let quotaLoadedAt = 0;
 let lastQuotaFlushAt = 0;
+let lastQuotaWriteHash = '';
+
+// PHASE 9: Cloudflare KV free tier = 100k reads / 1k writes per DAY. Track every
+// operation, coalesce redundant writes, and hard-cap writes so the account never
+// gets throttled or billed overage.
+const KV_LIMITS = { reads: 100000, writes: 1000 };
+const KV_WRITE_CAP = 600;            // safety margin below the 1,000/day limit
+const KV_FLUSH_MS = 120_000;         // was 25s → 120s (5x fewer writes)
+const KV_HYDRATE_MS = 300_000;       // was 60s → 300s (5x fewer reads)
+let kvOps = {
+  day: new Date().toISOString().slice(0, 10),
+  reads: 0,
+  writes: 0,
+  skippedWrites: 0,
+  blockedWrites: 0,
+  lastWriteAt: 0
+};
+
+function kvResetIfNewDay() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (kvOps.day !== today) {
+    kvOps = { day: today, reads: 0, writes: 0, skippedWrites: 0, blockedWrites: 0, lastWriteAt: 0 };
+  }
+}
+
+export function noteKvRead(n = 1) {
+  kvResetIfNewDay();
+  kvOps.reads += n;
+}
+
+// Returns true when the write is allowed by the daily cap. Does not perform it.
+export function kvWriteAllowed() {
+  kvResetIfNewDay();
+  return kvOps.writes < KV_WRITE_CAP;
+}
+
+// PHASE 9: Coalesced KV write — skips when nothing changed or when the daily cap
+// is reached. Returns whether the write actually happened.
+export function kvWriteMaybe(env, key, value) {
+  if (!env?.GATEWAY_KV) return false;
+  kvResetIfNewDay();
+  if (kvOps.writes >= KV_WRITE_CAP) {
+    kvOps.blockedWrites += 1;
+    return false;
+  }
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+  const hash = `${key}:${serialized.length}:${simpleHash(serialized)}`;
+  if (hash === lastQuotaWriteHash && Date.now() - kvOps.lastWriteAt < KV_FLUSH_MS) {
+    kvOps.skippedWrites += 1;
+    return false;
+  }
+  lastQuotaWriteHash = hash;
+  kvOps.writes += 1;
+  kvOps.lastWriteAt = Date.now();
+  const p = env.GATEWAY_KV.put(key, serialized).catch(() => {});
+  return true;
+}
+
+function simpleHash(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) { h = ((h << 5) - h) + str.charCodeAt(i); h |= 0; }
+  return h;
+}
+
+export function getKvUsage() {
+  kvResetIfNewDay();
+  return {
+    day: kvOps.day,
+    limits: KV_LIMITS,
+    writeCap: KV_WRITE_CAP,
+    used: {
+      reads: kvOps.reads,
+      writes: kvOps.writes,
+      percentOfFreeWriteLimit: Number(((kvOps.writes / KV_LIMITS.writes) * 100).toFixed(1))
+    },
+    saved: {
+      skippedDuplicateWrites: kvOps.skippedWrites,
+      blockedByCap: kvOps.blockedWrites
+    },
+    note: 'Per-isolate counters: a Cloudflare Worker may run several isolates, so totals under-report real usage. The 600/day write cap is the real guard.'
+  };
+}
 
 function ensureCurrentDay() {
   const today = new Date().toISOString().slice(0, 10);
@@ -95,8 +177,9 @@ function ensureCurrentDay() {
 export async function hydrateQuotaFromKV(env) {
   ensureCurrentDay();
   if (!env?.GATEWAY_KV) return;
-  if (Date.now() - quotaLoadedAt < 60_000) return;
+  if (Date.now() - quotaLoadedAt < KV_HYDRATE_MS) return;
   try {
+    noteKvRead(2);
     const [cfg, st] = await Promise.all([
       env.GATEWAY_KV.get('quota_cfg:v1', 'json'),
       env.GATEWAY_KV.get('quota:v1', 'json')
@@ -931,10 +1014,11 @@ export function recordQuotaUsage(env, ctx, { provider, slotIndex, headers, usage
     }
   }
 
-  if (env?.GATEWAY_KV && Date.now() - lastQuotaFlushAt > 25_000) {
+  if (env?.GATEWAY_KV && Date.now() - lastQuotaFlushAt > KV_FLUSH_MS) {
     lastQuotaFlushAt = Date.now();
-    const p = env.GATEWAY_KV.put('quota:v1', JSON.stringify(quotaState)).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(p);
+    // PHASE 9: coalesced write — duplicate state no longer costs a KV write.
+    kvWriteMaybe(env, 'quota:v1', quotaState);
+    if (ctx?.waitUntil) ctx.waitUntil(Promise.resolve());
   }
 }
 

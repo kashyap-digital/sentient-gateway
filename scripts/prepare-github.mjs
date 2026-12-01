@@ -201,4 +201,4 @@ console.log(`\nReady to push: ${OUT}`);
 console.log('Next:');
 console.log(`  cd ${OUT}`);
 console.log('  git init && git add -A && git commit -m "The Sentient Project — free-tier router with analytics, budgets and Puter.js fallback"');
-console.log('  git remote add origin https://github.com/<you>/ai-gateway.git && git push -u origin main');
+console.log('  git remote add origin https://github.com/<you>/sentient-gateway.git && git push -u origin main');

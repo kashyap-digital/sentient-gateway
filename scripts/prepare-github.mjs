@@ -170,8 +170,14 @@ if (hits.length) {
 console.log('\n  secret scan: CLEAN (0 matches for keys, tokens, account IDs, emails)');
 
 // 6. package.json
+// 6b. MIT license (kept in the source tree so the public repo ships with one)
+if (existsSync(join(ROOT, 'LICENSE'))) {
+  copyFileSync(join(ROOT, 'LICENSE'), join(OUT, 'LICENSE'));
+  console.log('  LICENSE');
+}
+
 writeFileSync(join(OUT, 'package.json'), JSON.stringify({
-  name: 'ai-gateway',
+  name: 'sentient-gateway',
   version: '2.0.0',
   private: true,
   type: 'module',
@@ -185,12 +191,14 @@ writeFileSync(join(OUT, 'package.json'), JSON.stringify({
     test: 'node scripts/test-gateway.mjs'
   },
   keywords: ['cloudflare-workers', 'ai-gateway', 'free-ai', 'puter-js', 'openai-compatible', 'anthropic-compatible', 'mcp'],
-  license: 'MIT'
+  license: 'MIT',
+  repository: { 'type': 'git', 'url': 'git+https://github.com/kashyap-digital/sentient-gateway.git' },
+  homepage: 'https://github.com/kashyap-digital/sentient-gateway#readme'
 }, null, 2));
 console.log('  package.json');
 
 console.log(`\nReady to push: ${OUT}`);
 console.log('Next:');
 console.log(`  cd ${OUT}`);
-console.log('  git init && git add -A && git commit -m "Unified AI Gateway — free-tier router with analytics, budgets and Puter.js fallback"');
+console.log('  git init && git add -A && git commit -m "The Sentient Project — free-tier router with analytics, budgets and Puter.js fallback"');
 console.log('  git remote add origin https://github.com/<you>/ai-gateway.git && git push -u origin main');

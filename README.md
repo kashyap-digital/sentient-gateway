@@ -1,4 +1,10 @@
-# Unified AI Gateway
+> **The Sentient Project** — an AI gateway that knows its own state: it tracks
+> quota per key, predicts exhaustion before it happens, adapts model choice from
+> measured latency, detects anomalies, and alerts. Not a proxy — a nervous system.
+
+# The Sentient Project
+
+### A self-aware, 100% free-tier AI gateway for Cloudflare Workers
 
 A production-grade, **100% free-tier** AI gateway for Cloudflare Workers. One OpenAI-compatible endpoint smart-routes across 20+ free providers, with per-key rate limits, budget caps, usage analytics, semantic caching, anomaly detection, A/B testing, and a frontier-model fallback via Puter.js.
 
@@ -49,8 +55,8 @@ A production-grade, **100% free-tier** AI gateway for Cloudflare Workers. One Op
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/ai-gateway.git
-cd ai-gateway
+git clone https://github.com/kashyap-digital/sentient-gateway.git
+cd sentient-gateway
 cp .env.example .env       # fill in your keys
 npm install
 ```

@@ -193,7 +193,7 @@ writeFileSync(join(OUT, 'package.json'), JSON.stringify({
   keywords: ['cloudflare-workers', 'ai-gateway', 'free-ai', 'puter-js', 'openai-compatible', 'anthropic-compatible', 'mcp'],
   license: 'MIT',
   repository: { 'type': 'git', 'url': 'git+https://github.com/kashyap-digital/sentient-gateway.git' },
-  homepage: 'https://github.com/kashyap-digital/sentient-gateway#readme'
+  homepage: 'https://thesentientproject.github.io/'
 }, null, 2));
 console.log('  package.json');
 

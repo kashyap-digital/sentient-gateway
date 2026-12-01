@@ -8,6 +8,7 @@
 [![Platform: Cloudflare Workers](https://img.shields.io/badge/Platform-Cloudflare%20Workers-orange)](https://workers.cloudflare.com)
 [![Free Tier](https://img.shields.io/badge/Cost-100%25%20free-green)](https://github.com/kashyap-digital/sentient-gateway)
 [![Deployed](https://img.shields.io/badge/Live-Gateway-blue)](https://ai-gateway.shashikantkashyap900.workers.dev)
+[![Website](https://img.shields.io/badge/Website-thesentientproject.github.io-purple)](https://thesentientproject.github.io/)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-brightgreen)](CONTRIBUTING.md)
 [![Open Issues](https://img.shields.io/github/issues/kashyap-digital/sentient-gateway)](https://github.com/kashyap-digital/sentient-gateway/issues)
 
@@ -102,6 +103,10 @@ node scripts/deploy-and-backup.mjs
 ```
 
 The deploy script reads your Cloudflare credentials from `.secrets.local.json` (never committed) and pushes the bundled worker to `https://ai-gateway.shashikantkashyap900.workers.dev` (or your own subdomain).
+
+## Project website
+
+Visit the project landing page at **[thesentientproject.github.io](https://thesentientproject.github.io/)** — hosted on GitHub Pages.
 
 ## Project structure
 

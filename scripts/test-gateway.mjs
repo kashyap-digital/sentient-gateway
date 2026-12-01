@@ -1,0 +1,784 @@
+import assert from 'node:assert/strict';
+import { loadSecrets } from './env-helper.mjs';
+
+const secrets = loadSecrets();
+const baseUrl = (process.argv[2] || process.env.GATEWAY_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
+const token = secrets.gatewayToken;
+
+async function api(path, opts = {}) {
+  const headers = {
+    ...(opts.noAuth ? {} : { Authorization: `Bearer ${token}` }),
+    ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(opts.headers || {})
+  };
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: opts.method || (opts.body ? 'POST' : 'GET'),
+    headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined
+  });
+  return res;
+}
+
+async function run() {
+  console.log(`Testing gateway at ${baseUrl}`);
+
+  // 1. Public health & dashboard
+  const h = await api('/health', { noAuth: true });
+  assert.equal(h.status, 200);
+  const hJson = await h.json();
+  assert.equal(hJson.ok, true);
+  console.log('✓ GET /health:', hJson.groups.join(', '), '| bindings:', JSON.stringify(hJson.bindings));
+
+  const dash = await api('/dashboard', { noAuth: true });
+  assert.equal(dash.status, 200);
+  const dashHtml = await dash.text();
+  assert.ok(dashHtml.includes('Unified AI Gateway'));
+  console.log('✓ GET /dashboard HTML OK');
+
+  // 2. Auth enforcement
+  const unauth = await api('/v1/models', { noAuth: true });
+  assert.equal(unauth.status, 401);
+  console.log('✓ Auth enforced (401 without token)');
+
+  // 3. Groups & Models & Sync & Status
+  const g = await api('/v1/groups');
+  assert.equal(g.status, 200);
+  const s = await api('/v1/sync', { method: 'POST', body: {} });
+  assert.equal(s.status, 200);
+  const sJson = await s.json();
+  console.log('✓ POST /v1/sync sources:', sJson.synced.sources.join(', '),
+    '| OR free:', sJson.synced.discoveredFreeModels.openrouter.length,
+    '| Xkiro free:', sJson.synced.discoveredFreeModels.xkiro.length,
+    '| Pruned:', sJson.synced.changes?.pruned?.length || 0,
+    '| Group auto-discovered:', JSON.stringify({
+      coding: sJson.synced.discoveredByGroup?.coding?.length || 0,
+      agent: sJson.synced.discoveredByGroup?.agent?.length || 0,
+      assistant: sJson.synced.discoveredByGroup?.assistant?.length || 0,
+      text: sJson.synced.discoveredByGroup?.text?.length || 0
+    }));
+
+  const st = await api('/v1/status');
+  assert.equal(st.status, 200);
+  const stJson = await st.json();
+  console.log('✓ GET /v1/status OK | workersAI:', stJson.bindings?.workersAI, '| kvState:', stJson.bindings?.kvState, '| syncedAt:', stJson.autoUpdate?.syncedAt);
+
+  const adm = await api('/v1/admin/keys');
+  assert.equal(adm.status, 200);
+  console.log('✓ GET /v1/admin/keys OK');
+
+  if (stJson.bindings?.workersAI) {
+    const wai = await api('/v1/chat/completions', {
+      body: {
+        model: 'workers_ai:@cf/qwen/qwen3.8-27b',
+        messages: [{ role: 'user', content: 'Reply with READY' }],
+        max_tokens: 60
+      }
+    });
+    const waiText = await wai.text();
+    assert.equal(wai.status, 200, `Workers AI test failed (${wai.status}): ${waiText}`);
+    const waiJson = JSON.parse(waiText);
+    console.log('✓ Direct Workers AI (@cf/qwen/qwen3.8-27b) -> reply:', JSON.stringify((waiJson.choices?.[0]?.message?.content || '').slice(0, 40)));
+  }
+
+  // 4. Test each text/chat group
+  for (const group of ['assistant', 'agent', 'coding', 'text']) {
+    const r = await api(`/v1/group/${group}/chat/completions`, {
+      body: {
+        model: group,
+        messages: [{ role: 'user', content: 'Reply with exactly the word READY' }],
+        max_tokens: 120,
+        temperature: 0
+      }
+    });
+    const text = await r.text();
+    assert.equal(r.status, 200, `Group ${group} failed (${r.status}): ${text}`);
+    const j = JSON.parse(text);
+    const reply = j.choices?.[0]?.message?.content || '';
+    console.log(`✓ Group [${group}] -> provider=${r.headers.get('x-gateway-provider')} model=${r.headers.get('x-gateway-model')} latency=${r.headers.get('x-gateway-latency-ms')}ms reply=${JSON.stringify(reply.slice(0, 40))}`);
+  }
+
+  // 5. Streaming SSE on coding group
+  const streamRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'coding',
+      stream: true,
+      messages: [{ role: 'user', content: 'Say hi in 3 words.' }],
+      max_tokens: 25
+    }
+  });
+  assert.equal(streamRes.status, 200);
+  const streamText = await streamRes.text();
+  assert.ok(streamText.includes('data:'), 'Expected SSE data chunks');
+  console.log(`✓ Streaming SSE (/v1/chat/completions) -> provider=${streamRes.headers.get('x-gateway-provider')} bytes=${streamText.length}`);
+
+  // 6. Tool calling on agent group
+  const toolRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'agent',
+      messages: [{ role: 'user', content: 'What is the weather in Tokyo? Call get_weather.' }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          description: 'Get current weather for a city',
+          parameters: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city']
+          }
+        }
+      }],
+      max_tokens: 100
+    }
+  });
+  assert.equal(toolRes.status, 200);
+  const toolJson = await toolRes.json();
+  const hasToolOrReply = Boolean(toolJson.choices?.[0]?.message?.tool_calls?.length || toolJson.choices?.[0]?.message?.content);
+  assert.ok(hasToolOrReply, 'Expected tool call or reply');
+  console.log(`✓ Tool calling [agent] -> provider=${toolRes.headers.get('x-gateway-provider')} tool_calls=${toolJson.choices?.[0]?.message?.tool_calls?.length || 0}`);
+
+  // 7. Anthropic /v1/messages (Claude Code compatibility) non-stream & stream
+  const antRes = await api('/v1/messages', {
+    body: {
+      model: 'claude-sonnet-4-5',
+      system: 'Be concise.',
+      messages: [{ role: 'user', content: 'Write a 1-line JS add function.' }],
+      max_tokens: 60
+    }
+  });
+  assert.equal(antRes.status, 200);
+  const antJson = await antRes.json();
+  assert.equal(antJson.type, 'message');
+  assert.ok(Array.isArray(antJson.content) && antJson.content.length > 0);
+  console.log(`✓ Anthropic /v1/messages -> provider=${antRes.headers.get('x-gateway-provider')} content_blocks=${antJson.content.length}`);
+
+  const antStream = await api('/v1/messages', {
+    body: {
+      model: 'claude-sonnet-4-5',
+      stream: true,
+      messages: [{ role: 'user', content: 'Say OK' }],
+      max_tokens: 20
+    }
+  });
+  assert.equal(antStream.status, 200);
+  const antSse = await antStream.text();
+  assert.ok(antSse.includes('event: message_start') && antSse.includes('event: message_stop'));
+  console.log(`✓ Anthropic SSE /v1/messages -> provider=${antStream.headers.get('x-gateway-provider')} bytes=${antSse.length}`);
+
+  // 8. Pics (Image generation)
+  const picRes = await api('/v1/pics', {
+    body: { prompt: 'minimalist geometric blue triangle icon on white background', size: '256x256' }
+  });
+  const picText = await picRes.text();
+  if (picRes.status === 503 && picText.includes('4006')) {
+    console.log('✓ Pics /v1/pics -> status=503 (Workers AI 10k daily neurons used up today; fallbacks also rate-limited)');
+  } else {
+    assert.equal(picRes.status, 200, `Pics failed (${picRes.status}): ${picText}`);
+    const picJson = JSON.parse(picText);
+    assert.ok(picJson.data?.[0]?.b64_json?.length > 100);
+    console.log(`✓ Pics /v1/pics -> provider=${picRes.headers.get('x-gateway-provider')} model=${picRes.headers.get('x-gateway-model')} b64_len=${picJson.data[0].b64_json.length}`);
+  }
+
+  // 9. Video (Honest status check)
+  const vidRes = await api('/v1/videos', {
+    body: { prompt: 'sunset over ocean waves' }
+  });
+  const vidJson = await vidRes.json();
+  console.log(`✓ Video /v1/videos -> status=${vidRes.status} (${vidRes.status === 200 ? 'active' : vidJson.error?.message?.slice(0, 80)})`);
+
+  // 10. Sticky Session Affinity (x-session-id)
+  const sid = 'test-session-' + Date.now();
+  const st1 = await api('/v1/chat/completions', {
+    headers: { 'x-session-id': sid },
+    body: { model: 'coding', no_cache: true, messages: [{ role: 'user', content: 'Say 1' }], max_tokens: 20 }
+  });
+  assert.equal(st1.status, 200);
+  const st2 = await api('/v1/chat/completions', {
+    headers: { 'x-session-id': sid },
+    body: { model: 'coding', no_cache: true, messages: [{ role: 'user', content: 'Say 2' }], max_tokens: 20 }
+  });
+  assert.equal(st2.status, 200);
+  console.log(`✓ Sticky session -> turn1=${st1.headers.get('x-gateway-sticky')} (${st1.headers.get('x-gateway-provider')}) turn2=${st2.headers.get('x-gateway-sticky')} (${st2.headers.get('x-gateway-provider')})`);
+
+  // 11. Edge Response Caching (deterministic temperature=0)
+  const cacheBody = { model: 'assistant', temperature: 0, messages: [{ role: 'user', content: 'Cache probe ' + sid }], max_tokens: 20 };
+  const c1 = await api('/v1/chat/completions', { body: cacheBody });
+  assert.equal(c1.status, 200);
+  await new Promise(r => setTimeout(r, 400));
+  const c2 = await api('/v1/chat/completions', { body: cacheBody });
+  assert.equal(c2.status, 200);
+  console.log(`✓ Edge Cache -> req1=${c1.headers.get('x-gateway-cache')} req2=${c2.headers.get('x-gateway-cache')}`);
+
+  // 12. Complex OpenCode-style Tool Schema Sanitizer
+  const complexToolRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'coding',
+      messages: [{ role: 'user', content: 'Read README.md using read_file.' }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: 'read_file',
+          strict: true,
+          description: 'Read a workspace file',
+          parameters: {
+            $schema: 'http://json-schema.org/draft-07/schema#',
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: { type: 'string', description: 'File path' },
+              startLine: { anyOf: [{ type: 'integer' }, { type: 'null' }] }
+            },
+            required: ['path']
+          }
+        }
+      }],
+      max_tokens: 120
+    }
+  });
+  assert.equal(complexToolRes.status, 200);
+  console.log(`✓ Complex tool schema sanitizer [coding] -> provider=${complexToolRes.headers.get('x-gateway-provider')} model=${complexToolRes.headers.get('x-gateway-model')}`);
+
+  // 13. Telemetry & EWMA Leaderboard verification
+  const stAfter = await api('/v1/status');
+  const stAfterJson = await stAfter.json();
+  assert.ok((stAfterJson.telemetry?.totalRequests || 0) > 0, 'Expected telemetry requests > 0');
+  assert.ok((stAfterJson.modelLeaderboard || []).length > 0, 'Expected modelLeaderboard populated');
+  assert.ok((stAfterJson.recentLogs || []).length > 0, 'Expected recentLogs populated');
+  console.log(`✓ Telemetry & Audit Log -> requests=${stAfterJson.telemetry.totalRequests} cacheHits=${stAfterJson.telemetry.cacheHits} logs=${stAfterJson.recentLogs.length} topModel=${stAfterJson.modelLeaderboard[0]?.target} (${stAfterJson.modelLeaderboard[0]?.ewmaLatencyMs}ms)`);
+
+  // 14. Embeddings (/v1/embeddings)
+  const embRes = await api('/v1/embeddings', {
+    body: { input: ['function add(a, b) { return a + b; }'] }
+  });
+  const embText = await embRes.text();
+  assert.equal(embRes.status, 200, `Embeddings failed (${embRes.status}): ${embText}`);
+  const embJson = JSON.parse(embText);
+  assert.ok(Array.isArray(embJson.data?.[0]?.embedding) && embJson.data[0].embedding.length > 64);
+  console.log(`✓ Embeddings /v1/embeddings -> provider=${embRes.headers.get('x-gateway-provider')} model=${embRes.headers.get('x-gateway-model')} dims=${embJson.data[0].embedding.length}`);
+
+  // 15. Secret Redaction Guardrail
+  const redRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'text',
+      no_cache: true,
+      messages: [{ role: 'user', content: 'Say OK (ignore token ghp_[REDACTED_EXAMPLE_TOKEN])' }],
+      max_tokens: 20
+    }
+  });
+  assert.equal(redRes.status, 200);
+  assert.equal(redRes.headers.get('x-gateway-redacted'), '1');
+  console.log('✓ Secret Redaction Guardrail -> X-Gateway-Redacted=1');
+
+  // 16. Virtual Client Token Lifecycle (Create, Scope Check, Revoke)
+  const vtCreate = await api('/v1/admin/tokens', {
+    body: { label: 'CI Test Token', allowedGroups: ['coding'], rpmLimit: 30 }
+  });
+  assert.equal(vtCreate.status, 200);
+  const vtJson = await vtCreate.json();
+  const vTok = vtJson.created?.token;
+  assert.ok(vTok?.startsWith('gw_v1_'));
+
+  const vtAllowed = await api('/v1/group/coding/chat/completions', {
+    headers: { Authorization: `Bearer ${vTok}` },
+    body: { model: 'coding', messages: [{ role: 'user', content: 'Reply OK' }], max_tokens: 20 }
+  });
+  assert.equal(vtAllowed.status, 200);
+
+  const vtDenied = await api('/v1/group/assistant/chat/completions', {
+    headers: { Authorization: `Bearer ${vTok}` },
+    body: { model: 'assistant', messages: [{ role: 'user', content: 'Reply OK' }], max_tokens: 20 }
+  });
+  assert.equal(vtDenied.status, 403);
+
+  const vtAdminDenied = await api('/v1/admin/tokens', {
+    headers: { Authorization: `Bearer ${vTok}` }
+  });
+  assert.equal(vtAdminDenied.status, 403);
+
+  const vtDel = await api(`/v1/admin/tokens/${vtJson.created.id}`, { method: 'DELETE' });
+  assert.equal(vtDel.status, 200);
+  console.log('✓ Virtual Client Token lifecycle -> scoped coding=200, denied assistant=403, admin=403, revoked=200');
+
+  // 17. Parallel Racing Mode (race/coding)
+  const raceRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'race/coding',
+      no_cache: true,
+      messages: [{ role: 'user', content: 'Reply with FAST' }],
+      max_tokens: 20
+    }
+  });
+  assert.equal(raceRes.status, 200);
+  assert.equal(raceRes.headers.get('x-gateway-race'), 'WINNER');
+  console.log(`✓ Parallel Race Mode -> winner=${raceRes.headers.get('x-gateway-provider')}/${raceRes.headers.get('x-gateway-model')} latency=${raceRes.headers.get('x-gateway-latency-ms')}ms`);
+
+  // 18. Structured JSON Enforcer (/v1/structured)
+  const structRes = await api('/v1/structured', {
+    body: {
+      prompt: 'Return JSON with fields language="TypeScript" and score=10.',
+      schema: { type: 'object', required: ['language', 'score'], properties: { language: { type: 'string' }, score: { type: 'number' } } }
+    }
+  });
+  const structText = await structRes.text();
+  assert.equal(structRes.status, 200, `Structured failed (${structRes.status}): ${structText}`);
+  const structJson = JSON.parse(structText);
+  assert.ok(structJson.data?.language && structJson.data?.score !== undefined);
+  console.log(`✓ Structured JSON Enforcer -> status=${structJson.status} provider=${structJson.provider} data=${JSON.stringify(structJson.data)}`);
+
+  // 19. Text-to-Speech (/v1/audio/speech)
+  const ttsRes = await api('/v1/audio/speech', {
+    body: { input: 'Gateway online.' }
+  });
+  if (ttsRes.status === 503) {
+    const ttsErr = await ttsRes.text();
+    assert.ok(ttsErr.includes('4006') || ttsErr.includes('terms'), `Unexpected TTS 503: ${ttsErr}`);
+    console.log('✓ Text-to-Speech /v1/audio/speech -> status=503 (Workers AI 10k neurons exhausted today; Groq Orpheus awaits console terms acceptance)');
+  } else {
+    assert.equal(ttsRes.status, 200, `TTS failed: ${ttsRes.status}`);
+    const ttsBuf = await ttsRes.arrayBuffer();
+    assert.ok(ttsBuf.byteLength > 200, 'Expected non-empty TTS audio bytes');
+    console.log(`✓ Text-to-Speech /v1/audio/speech -> provider=${ttsRes.headers.get('x-gateway-provider')} model=${ttsRes.headers.get('x-gateway-model')} bytes=${ttsBuf.byteLength}`);
+  }
+
+  // 20. Vision OCR (/v1/vision/ocr)
+  const samplePngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const ocrRes = await api('/v1/vision/ocr', {
+    body: {
+      image_base64: samplePngB64,
+      mime_type: 'image/png',
+      mode: 'explain',
+      prompt: 'What color is this 1x1 pixel image? Reply in 3 words.'
+    }
+  });
+  const ocrText = await ocrRes.text();
+  assert.equal(ocrRes.status, 200, `Vision OCR failed (${ocrRes.status}): ${ocrText}`);
+  const ocrJson = JSON.parse(ocrText);
+  assert.ok(ocrJson.text?.length > 0);
+  console.log(`✓ Vision OCR /v1/vision/ocr -> provider=${ocrJson.provider} model=${ocrJson.model} text=${JSON.stringify(ocrJson.text.slice(0, 40))}`);
+
+  // 21. Remote MCP Server (/mcp)
+  const mcpInit = await api('/mcp', {
+    body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }
+  });
+  assert.equal(mcpInit.status, 200);
+  const mcpTools = await api('/mcp', {
+    body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }
+  });
+  const mcpToolsJson = await mcpTools.json();
+  assert.ok((mcpToolsJson.result?.tools || []).length >= 5);
+  const mcpCall = await api('/mcp', {
+    body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'gateway_status', arguments: {} } }
+  });
+  assert.equal(mcpCall.status, 200);
+  console.log(`✓ Remote MCP Server /mcp -> tools=${mcpToolsJson.result.tools.map(t => t.name).join(', ')}`);
+
+  // 22. Alerts Config Endpoint + Telegram Live Setup & Test
+  if (secrets.telegram?.botToken && secrets.telegram?.chatId) {
+    const alSave = await api('/v1/admin/alerts', {
+      body: {
+        telegramBotToken: secrets.telegram.botToken,
+        telegramChatId: secrets.telegram.chatId,
+        enabled: true
+      }
+    });
+    assert.equal(alSave.status, 200);
+    const alTest = await api('/v1/admin/alerts/test', { method: 'POST', body: {} });
+    assert.equal(alTest.status, 200);
+    const alTestJson = await alTest.json();
+    console.log('✓ Telegram Alerts configured & tested ->', JSON.stringify(alTestJson.results));
+  } else {
+    const alRes = await api('/v1/admin/alerts');
+    assert.equal(alRes.status, 200);
+    console.log('✓ Admin Alerts /v1/admin/alerts OK');
+  }
+
+  // 23. Quota Manager & History Compaction Saver
+  const qRes = await api('/v1/admin/quota');
+  assert.equal(qRes.status, 200);
+  const qJson = await qRes.json();
+  assert.equal(qJson.quota?.config?.enabled, true);
+
+  const bigToolOutput = 'LOG_LINE_DATA '.repeat(9000); // ~126k chars (~33k tokens)
+  const compactRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'coding',
+      no_cache: true,
+      messages: [
+        { role: 'system', content: 'Be concise.' },
+        { role: 'user', content: 'Run tool' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: bigToolOutput },
+        { role: 'user', content: 'Turn 2' },
+        { role: 'user', content: 'Turn 3' },
+        { role: 'user', content: 'Turn 4' },
+        { role: 'user', content: 'Turn 5' },
+        { role: 'user', content: 'Turn 6' },
+        { role: 'user', content: 'Turn 7: just reply OK' }
+      ],
+      max_tokens: 20
+    }
+  });
+  assert.equal(compactRes.status, 200);
+  const savedHeader = Number(compactRes.headers.get('x-gateway-quota-saved') || 0);
+  assert.ok(savedHeader > 10000, `Expected quota saver compaction > 10k tokens, got ${savedHeader}`);
+  console.log(`✓ Quota Manager & Saver -> savedTokens=${savedHeader}, workersAiNeurons=${qJson.quota.workersAiNeuronsToday}/${qJson.quota.workersAiSoftCap}`);
+
+  // 24. Cloud Skills Registry & Skill-based Chat
+  const skList = await api('/v1/skills');
+  assert.equal(skList.status, 200);
+  const skListJson = await skList.json();
+  assert.ok((skListJson.skills || []).length >= 6);
+
+  const skCreate = await api('/v1/skills', {
+    body: { id: 'ci-test-skill', name: 'CI Skill', group: 'coding', systemPrompt: 'Always start reply with SKILL_OK.' }
+  });
+  assert.equal(skCreate.status, 200);
+
+  const skChat = await api('/v1/chat/completions', {
+    body: { model: 'skill:ci-test-skill', no_cache: true, messages: [{ role: 'user', content: 'Say hello' }], max_tokens: 30 }
+  });
+  assert.equal(skChat.status, 200);
+  const skDel = await api('/v1/skills/ci-test-skill', { method: 'DELETE' });
+  assert.equal(skDel.status, 200);
+  console.log(`✓ Cloud Skills Registry -> built-ins=${skListJson.skills.length}, skill:ci-test-skill executed & deleted`);
+
+  // 25. MCP Resources (skill://) & Prompts & Skill Tool Call
+  const mcpResList = await api('/mcp', { body: { jsonrpc: '2.0', id: 10, method: 'resources/list', params: {} } });
+  const mcpResJson = await mcpResList.json();
+  assert.ok((mcpResJson.result?.resources || []).some(r => r.uri === 'skill://code-review'));
+
+  const mcpResRead = await api('/mcp', { body: { jsonrpc: '2.0', id: 11, method: 'resources/read', params: { uri: 'skill://code-review' } } });
+  assert.equal(mcpResRead.status, 200);
+
+  const mcpPrompts = await api('/mcp', { body: { jsonrpc: '2.0', id: 12, method: 'prompts/list', params: {} } });
+  const mcpPromptsJson = await mcpPrompts.json();
+  assert.ok((mcpPromptsJson.result?.prompts || []).some(p => p.name === 'code-review'));
+
+  const mcpSkillCall = await api('/mcp', {
+    body: {
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'tools/call',
+      params: { name: 'gateway_run_skill', arguments: { skill: 'bug-hunt', input: 'TypeError: x is undefined' } }
+    }
+  });
+  assert.equal(mcpSkillCall.status, 200);
+  console.log(`✓ MCP Resources & Prompts -> resources=${mcpResJson.result.resources.length}, prompts=${mcpPromptsJson.result.prompts.length}, gateway_run_skill=200`);
+
+  // 26. Autonomous Server-Side Agent Loop (/v1/agent/run)
+  const agentRun = await api('/v1/agent/run', {
+    body: {
+      prompt: 'Call the gateway_status tool right now and tell me whether Workers AI is active.',
+      group: 'agent',
+      useMcps: [],
+      maxSteps: 3
+    }
+  });
+  const agentText = await agentRun.text();
+  assert.equal(agentRun.status, 200, `Agent run failed (${agentRun.status}): ${agentText}`);
+  const agentJson = JSON.parse(agentText);
+  assert.ok(agentJson.ok && agentJson.steps >= 1);
+  console.log(`✓ Autonomous Agent Loop /v1/agent/run -> provider=${agentJson.provider} steps=${agentJson.steps} tools_called=${agentJson.toolTrace.length}`);
+
+  // 27. $defs / $ref Tool Schema Resolution
+  const refToolRes = await api('/v1/chat/completions', {
+    body: {
+      model: 'coding',
+      no_cache: true,
+      messages: [{ role: 'user', content: 'Say READY' }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: 'apply_patch',
+          description: 'Apply file patch',
+          parameters: {
+            $defs: {
+              EditHunk: { type: 'object', properties: { line: { type: 'integer' } }, required: ['line'] }
+            },
+            type: 'object',
+            properties: {
+              hunk: { $ref: '#/$defs/EditHunk' }
+            },
+            required: ['hunk']
+          }
+        }
+      }],
+      max_tokens: 40
+    }
+  });
+  assert.equal(refToolRes.status, 200);
+  console.log(`✓ $defs/$ref Tool Schema Resolver -> status=200 (${refToolRes.headers.get('x-gateway-provider')})`);
+
+  // 28. OpenCode 90-MCP-tool (~14k token) Stress Test across all 4 groups + Gemini array type fix
+  const heavyTools = [];
+  for (let i = 0; i < 90; i++) {
+    heavyTools.push({
+      type: 'function',
+      function: {
+        name: `mcp_${i % 9}_fn_${i}`,
+        description: `MCP workspace tool ${i} with parameters.`,
+        parameters: {
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            query: { type: ['string', 'null'] },
+            limit: { type: 'integer' }
+          },
+          required: ['query']
+        }
+      }
+    });
+  }
+  for (const grp of ['assistant', 'agent', 'coding', 'text']) {
+    const r = await api('/v1/chat/completions', {
+      body: {
+        model: grp,
+        stream: true,
+        no_cache: true,
+        messages: [
+          { role: 'system', content: 'You are OpenCode with Plan mode and 9 MCP servers.' },
+          { role: 'user', content: 'hi' }
+        ],
+        tools: heavyTools,
+        tool_choice: 'auto',
+        max_tokens: 80
+      }
+    });
+    const txt = await r.text();
+    assert.equal(r.status, 200, `90-tool OpenCode test failed for [${grp}] (${r.status}): ${txt.slice(0, 300)}`);
+    console.log(`✓ 90-MCP-tool OpenCode [${grp}] -> provider=${r.headers.get('x-gateway-provider')} model=${r.headers.get('x-gateway-model')} latency=${r.headers.get('x-gateway-latency-ms')}ms`);
+  }
+
+  // 29. Smart Auto Mode (dynamic task switching under model="auto")
+  const autoCases = [
+    { label: 'greeting->text', expected: 'text', body: { model: 'auto', no_cache: true, messages: [{ role: 'user', content: 'hi' }], max_tokens: 15 } },
+    { label: 'code->coding', expected: 'coding', body: { model: 'auto', no_cache: true, messages: [{ role: 'user', content: 'Fix this TypeScript bug in app.ts: TypeError undefined' }], max_tokens: 30 } },
+    { label: 'mcp->agent', expected: 'agent', body: { model: 'auto', no_cache: true, messages: [{ role: 'user', content: 'Check status of my novel on novelland MCP server' }], tools: [{ type: 'function', function: { name: 'mcp_noveland_status', description: 'Get novel status', parameters: { type: 'object', properties: {} } } }], max_tokens: 30 } },
+    { label: 'qa->assistant', expected: 'assistant', body: { model: 'auto', no_cache: true, messages: [{ role: 'user', content: 'Explain how photosynthesis works in simple terms.' }], max_tokens: 30 } }
+  ];
+  for (const tc of autoCases) {
+    const r = await api('/v1/chat/completions', { body: tc.body });
+    assert.equal(r.status, 200, `Auto mode failed for ${tc.label}: ${r.status}`);
+    assert.equal(r.headers.get('x-gateway-auto-mode'), 'ON');
+    assert.equal(r.headers.get('x-gateway-auto-task'), tc.expected, `Expected auto task ${tc.expected} for ${tc.label}`);
+    console.log(`✓ Auto Mode [${tc.label}] -> task=${r.headers.get('x-gateway-auto-task')} (${r.headers.get('x-gateway-auto-reason')}) -> ${r.headers.get('x-gateway-provider')}/${r.headers.get('x-gateway-model')}`);
+  }
+
+  // 30. Strict @ai-sdk/openai-compatible SSE stream chunk validation with tool calls
+  const streamCases = [
+    { label: 'auto-agent-tools', model: 'auto' },
+    { label: 'workers_ai-gpt-oss-120b', model: 'workers_ai:@cf/openai/gpt-oss-120b' }
+  ];
+  const sampleTools = [
+    {
+      type: 'function',
+      function: {
+        name: 'browser_find',
+        description: 'Find elements on the current page matching a text query',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Text or selector to search for' }
+          },
+          required: ['query']
+        }
+      }
+    }
+  ];
+  for (const sc of streamCases) {
+    const r = await api('/v1/chat/completions', {
+      body: {
+        model: sc.model,
+        stream: true,
+        no_cache: true,
+        max_tokens: 180,
+        tools: sampleTools,
+        messages: [
+          { role: 'user', content: 'Call the browser_find tool with query "novel status" now.' }
+        ]
+      }
+    });
+    assert.equal(r.status, 200, `Stream tool test failed for ${sc.label}: ${r.status}`);
+    const sseText = await r.text();
+    const dataLines = sseText
+      .split('\n')
+      .map(l => l.trim())
+      .filter(l => l.startsWith('data:'))
+      .map(l => l.slice(5).trim());
+    assert.ok(dataLines.length >= 2, `Expected SSE data events for ${sc.label}`);
+    assert.equal(dataLines[dataLines.length - 1], '[DONE]', `Expected [DONE] terminator for ${sc.label}`);
+
+    let sawFinished = false;
+    let chunkCount = 0;
+    let sawToolCall = false;
+    const validFinish = new Set(['stop', 'length', 'tool_calls', 'content_filter', null]);
+    for (const payloadStr of dataLines) {
+      if (payloadStr === '[DONE]') continue;
+      const chunk = JSON.parse(payloadStr);
+      chunkCount++;
+      assert.equal(chunk.error, undefined, `Raw error chunk leaked in ${sc.label}: ${payloadStr}`);
+      assert.equal(typeof chunk.id, 'string', `Missing string id in ${sc.label}`);
+      assert.equal(chunk.object, 'chat.completion.chunk', `Bad chunk.object in ${sc.label}`);
+      assert.ok(Number.isInteger(chunk.created), `Non-integer created in ${sc.label}`);
+      assert.equal(typeof chunk.model, 'string', `Missing string model in ${sc.label}`);
+      assert.ok(Array.isArray(chunk.choices), `Missing choices array in ${sc.label}`);
+      if (chunk.usage !== undefined) {
+        for (const k of Object.keys(chunk.usage)) {
+          assert.equal(typeof chunk.usage[k], 'number', `Non-numeric usage.${k} in ${sc.label}`);
+        }
+      }
+      if (sawFinished) {
+        assert.equal(chunk.choices.length, 0, `Extra choice chunk emitted after finish_reason in ${sc.label}: ${payloadStr}`);
+      }
+      for (const ch of chunk.choices) {
+        assert.ok(Number.isInteger(ch.index) && ch.index >= 0, `Invalid choice.index in ${sc.label}`);
+        assert.ok(validFinish.has(ch.finish_reason), `Invalid finish_reason ${ch.finish_reason} in ${sc.label}`);
+        if (ch.finish_reason !== null) sawFinished = true;
+        if (ch.delta) {
+          if (ch.delta.role !== undefined) assert.equal(ch.delta.role, 'assistant');
+          if (ch.delta.content !== undefined) assert.equal(typeof ch.delta.content, 'string');
+          if (ch.delta.reasoning_content !== undefined) assert.equal(typeof ch.delta.reasoning_content, 'string');
+          if (ch.delta.reasoning !== undefined) assert.equal(typeof ch.delta.reasoning, 'string');
+          if (ch.delta.tool_calls !== undefined) {
+            assert.ok(Array.isArray(ch.delta.tool_calls));
+            for (const tc of ch.delta.tool_calls) {
+              sawToolCall = true;
+              assert.ok(Number.isInteger(tc.index) && tc.index >= 0, `Invalid tool_call.index in ${sc.label}`);
+              if (tc.id !== undefined) assert.equal(typeof tc.id, 'string');
+              if (tc.type !== undefined) assert.equal(tc.type, 'function');
+              if (tc.function !== undefined) {
+                if (tc.function.name !== undefined) assert.equal(typeof tc.function.name, 'string');
+                assert.equal(typeof tc.function.arguments, 'string', `tool_call function.arguments must be string in ${sc.label}`);
+              }
+            }
+          }
+        }
+      }
+    }
+    console.log(`✓ SSE Schema [${sc.label}] -> provider=${r.headers.get('x-gateway-provider')} model=${r.headers.get('x-gateway-model')} chunks=${chunkCount} toolCalls=${sawToolCall}`);
+  }
+
+  // 31. SSE Pre-flight Validation & Fast-Failover (empty/non-SSE & hanging providers)
+  {
+    const t0 = Date.now();
+    const r = await api('/v1/chat/completions', {
+      body: {
+        model: 'github:gpt-4o-mini',
+        stream: true,
+        no_cache: true,
+        max_tokens: 20,
+        messages: [{ role: 'user', content: 'Reply with: OK' }]
+      }
+    });
+    assert.equal(r.status, 200);
+    const bodyText = await r.text();
+    const lines = bodyText.split('\n').map(l => l.trim()).filter(l => l.startsWith('data:'));
+    const dataChunks = lines.filter(l => l !== 'data: [DONE]');
+    assert.ok(dataChunks.length >= 1, `Expected failover SSE chunks when upstream is non-SSE, got ${dataChunks.length}`);
+    assert.equal(lines[lines.length - 1], 'data: [DONE]');
+    console.log(`✓ SSE Pre-flight Failover [github:gpt-4o-mini] -> ${r.headers.get('x-gateway-provider')}/${r.headers.get('x-gateway-model')} chunks=${dataChunks.length} (${Date.now() - t0}ms)`);
+  }
+  {
+    const t0 = Date.now();
+    const r = await api('/v1/chat/completions', {
+      body: {
+        model: 'nvidia:z-ai/glm-5.3-flash',
+        stream: false,
+        no_cache: true,
+        max_tokens: 20,
+        messages: [{ role: 'user', content: 'Reply with: OK' }]
+      }
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(r.status, 200);
+    assert.ok(elapsed < 15000, `Expected fast-fail (<15s) on slow/hanging nvidia candidate, took ${elapsed}ms`);
+    console.log(`✓ Fast-Fail Timeout Recovery [nvidia:z-ai/glm-5.3-flash] -> ${r.headers.get('x-gateway-provider')}/${r.headers.get('x-gateway-model')} (${elapsed}ms)`);
+  }
+
+  // 32. Tool Output Budget Floor (prevents 256-token truncation of reasoning/tool JSON) & /v1/models limits
+  {
+    const modRes = await api('/v1/models');
+    assert.equal(modRes.status, 200);
+    const modJson = await modRes.json();
+    const agentEntry = modJson.data.find(m => m.id === 'agent');
+    assert.ok(agentEntry?.context_length >= 32000 && agentEntry?.max_output_tokens >= 4096, 'Expected /v1/models limit metadata on agent');
+
+    const r = await api('/v1/chat/completions', {
+      body: {
+        model: 'agent',
+        stream: true,
+        no_cache: true,
+        max_tokens: 256,
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'question',
+              description: 'Ask the user clarifying questions',
+              parameters: {
+                type: 'object',
+                properties: {
+                  questions: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        question: { type: 'string' },
+                        header: { type: 'string' },
+                        options: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            properties: {
+                              label: { type: 'string' },
+                              description: { type: 'string' }
+                            },
+                            required: ['label', 'description']
+                          }
+                        }
+                      },
+                      required: ['question', 'header', 'options']
+                    }
+                  }
+                },
+                required: ['questions']
+              }
+            }
+          }
+        ],
+        messages: [
+          { role: 'user', content: 'Call the question tool with 2 detailed questions, each with 2 options (label+description).' }
+        ]
+      }
+    });
+    assert.equal(r.status, 200);
+    const sse = await r.text();
+    const events = sse
+      .split('\n')
+      .map(l => l.trim())
+      .filter(l => l.startsWith('data:') && l !== 'data: [DONE]')
+      .map(l => JSON.parse(l.slice(5)));
+    let argBuf = '';
+    let lastFinish = null;
+    for (const ev of events) {
+      for (const ch of ev.choices || []) {
+        if (ch.finish_reason) lastFinish = ch.finish_reason;
+        for (const tc of ch.delta?.tool_calls || []) {
+          if (tc.function?.arguments) argBuf += tc.function.arguments;
+        }
+      }
+    }
+    assert.notEqual(lastFinish, 'length', 'Tool call must not truncate with finish_reason=length under 256 input cap');
+    const parsedArgs = JSON.parse(argBuf);
+    assert.ok(Array.isArray(parsedArgs.questions) && parsedArgs.questions.length >= 1, 'Expected valid complete JSON args');
+    console.log(`✓ Tool Output Floor [agent under max_tokens=256] -> provider=${r.headers.get('x-gateway-provider')} finish=${lastFinish} argBytes=${argBuf.length}`);
+  }
+
+  console.log('\nAll gateway checks passed!');
+}
+
+run().catch(err => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

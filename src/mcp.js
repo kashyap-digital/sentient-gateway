@@ -1,0 +1,319 @@
+import {
+  routeImageGeneration,
+  routeEmbeddings
+} from './router.js';
+import { executeStructuredJson } from './structured.js';
+import { getStatusSnapshot } from './state.js';
+import { listSkills, getSkill, listRemoteMcps } from './skills.js';
+import { runGatewayAgentLoop } from './agent.js';
+
+const MCP_TOOLS = [
+  {
+    name: 'gateway_chat',
+    description: 'Send a prompt to any Unified AI Gateway group (coding, agent, assistant, text) with automatic failover.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', enum: ['coding', 'agent', 'assistant', 'text'], default: 'coding' },
+        prompt: { type: 'string' },
+        system: { type: 'string' },
+        skill: { type: 'string', description: 'Optional cloud skill id (e.g. code-review, bug-hunt, refactor)' },
+        race: { type: 'boolean', description: 'Race 2 providers in parallel and return the fastest response' }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'gateway_agent_run',
+    description: 'Execute an autonomous multi-step agent loop using cloud skills and registered remote MCP servers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string' },
+        skill: { type: 'string', description: 'Optional skill id to guide the agent' },
+        group: { type: 'string', enum: ['coding', 'agent', 'assistant'], default: 'agent' },
+        useMcps: { type: 'array', items: { type: 'string' }, description: 'Optional list of remote MCP server ids' },
+        maxSteps: { type: 'integer', default: 4 }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'gateway_list_skills',
+    description: 'List all cloud coding/agent skills and registered remote MCP servers.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'gateway_run_skill',
+    description: 'Run a named cloud skill (e.g. code-review, bug-hunt, security-audit) against provided code or context.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        skill: { type: 'string' },
+        input: { type: 'string' }
+      },
+      required: ['skill', 'input']
+    }
+  },
+  {
+    name: 'gateway_generate_image',
+    description: 'Generate an image via Cloudflare Workers AI FLUX / Gemini Image / Pollinations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string' },
+        size: { type: 'string', default: '1024x1024' }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'gateway_embed',
+    description: 'Generate vector embeddings using Cloudflare Workers AI BGE-M3 or Gemini Embedding.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' }
+      },
+      required: ['text']
+    }
+  },
+  {
+    name: 'gateway_structured_json',
+    description: 'Generate guaranteed valid JSON matching an optional JSON schema.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string' },
+        schema: { type: 'object' }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'gateway_status',
+    description: 'Check live provider health, telemetry, Workers AI / KV bindings, quota usage, and auto-updated free model counts.',
+    inputSchema: { type: 'object', properties: {} }
+  }
+];
+
+function rpcResult(id, result) {
+  return { jsonrpc: '2.0', id, result };
+}
+
+function rpcError(id, code, message) {
+  return { jsonrpc: '2.0', id, error: { code, message } };
+}
+
+export async function handleMCPRequest(request, env, ctx, authCtx, routeChatFn) {
+  let msg;
+  try {
+    msg = await request.json();
+  } catch {
+    return rpcError(null, -32700, 'Parse error');
+  }
+
+  const { id, method, params } = msg || {};
+
+  if (method === 'initialize') {
+    return rpcResult(id, {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {}, resources: {}, prompts: {} },
+      serverInfo: { name: 'unified-ai-gateway', version: '2.1.0' }
+    });
+  }
+
+  if (method === 'notifications/initialized') {
+    return { ok: true, notification: true };
+  }
+
+  if (method === 'ping') {
+    return rpcResult(id, {});
+  }
+
+  if (method === 'resources/list') {
+    const resources = listSkills().map(s => ({
+      uri: `skill://${s.id}`,
+      name: s.name,
+      description: s.description,
+      mimeType: 'text/markdown'
+    }));
+    return rpcResult(id, { resources });
+  }
+
+  if (method === 'resources/read') {
+    const uri = String(params?.uri || '');
+    const skillId = uri.startsWith('skill://') ? uri.slice(8) : '';
+    const skill = getSkill(skillId);
+    if (!skill) return rpcError(id, -32602, `Skill resource not found: ${uri}`);
+    return rpcResult(id, {
+      contents: [{
+        uri,
+        mimeType: 'text/markdown',
+        text: `# ${skill.name} (${skill.group})\n\n${skill.description}\n\n## Instructions\n${skill.systemPrompt}`
+      }]
+    });
+  }
+
+  if (method === 'prompts/list') {
+    const prompts = listSkills().map(s => ({
+      name: s.id,
+      description: s.description,
+      arguments: [{ name: 'input', description: 'Code, logs, or task description', required: true }]
+    }));
+    return rpcResult(id, { prompts });
+  }
+
+  if (method === 'prompts/get') {
+    const skill = getSkill(params?.name);
+    if (!skill) return rpcError(id, -32602, `Skill prompt not found: ${params?.name}`);
+    const userInput = params?.arguments?.input || '';
+    return rpcResult(id, {
+      description: skill.description,
+      messages: [
+        { role: 'user', content: { type: 'text', text: `${skill.systemPrompt}\n\n---\n${userInput}` } }
+      ]
+    });
+  }
+
+  if (method === 'tools/list') {
+    return rpcResult(id, { tools: MCP_TOOLS });
+  }
+
+  if (method === 'tools/call') {
+    const toolName = params?.name;
+    const args = params?.arguments || {};
+
+    if (toolName === 'gateway_status') {
+      return rpcResult(id, {
+        content: [{ type: 'text', text: JSON.stringify(getStatusSnapshot(env), null, 2) }]
+      });
+    }
+
+    if (toolName === 'gateway_list_skills') {
+      return rpcResult(id, {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ skills: listSkills(), remoteMcps: listRemoteMcps() }, null, 2)
+        }]
+      });
+    }
+
+    if (toolName === 'gateway_run_skill') {
+      const skill = getSkill(args.skill);
+      if (!skill) return rpcError(id, -32602, `Unknown skill: ${args.skill}`);
+      const res = await routeChatFn({
+        env,
+        ctx,
+        payload: {
+          model: skill.group,
+          messages: [
+            { role: 'system', content: skill.systemPrompt },
+            { role: 'user', content: String(args.input || '') }
+          ]
+        },
+        forcedGroup: skill.group
+      });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Upstream error');
+      return rpcResult(id, {
+        content: [{ type: 'text', text: `[skill:${skill.id} | ${res.provider}/${res.model}]\n${res.json?.choices?.[0]?.message?.content || ''}` }]
+      });
+    }
+
+    if (toolName === 'gateway_agent_run') {
+      const grp = args.group || 'agent';
+      if (authCtx?.allowedGroups && !authCtx.allowedGroups.includes(grp)) {
+        return rpcError(id, -32003, `Token not allowed for group: ${grp}`);
+      }
+      const res = await runGatewayAgentLoop({
+        env,
+        ctx,
+        messages: [{ role: 'user', content: String(args.prompt || '') }],
+        group: grp,
+        skillId: args.skill || null,
+        useMcps: args.useMcps || null,
+        maxSteps: args.maxSteps || 4
+      });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Agent execution failed');
+      return rpcResult(id, {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            provider: res.provider,
+            model: res.model,
+            steps: res.steps,
+            toolTrace: res.toolTrace,
+            reply: res.reply
+          }, null, 2)
+        }]
+      });
+    }
+
+    if (toolName === 'gateway_chat') {
+      const skill = getSkill(args.skill);
+      const grp = skill?.group || args.group || 'coding';
+      if (authCtx?.allowedGroups && !authCtx.allowedGroups.includes(grp)) {
+        return rpcError(id, -32003, `Token not allowed for group: ${grp}`);
+      }
+      const messages = [];
+      if (skill) messages.push({ role: 'system', content: skill.systemPrompt });
+      if (args.system) messages.push({ role: 'system', content: String(args.system) });
+      messages.push({ role: 'user', content: String(args.prompt || '') });
+      const res = await routeChatFn({
+        env,
+        ctx,
+        payload: { model: grp, messages, race: Boolean(args.race) },
+        forcedGroup: grp
+      });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Upstream error');
+      const reply = res.json?.choices?.[0]?.message?.content || '';
+      return rpcResult(id, {
+        content: [{ type: 'text', text: `[${res.provider}/${res.model} ${res.latencyMs}ms]\n${reply}` }]
+      });
+    }
+
+    if (toolName === 'gateway_generate_image') {
+      const res = await routeImageGeneration({ env, ctx, prompt: String(args.prompt || ''), size: args.size || '1024x1024' });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Image error');
+      return rpcResult(id, {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            provider: res.provider,
+            model: res.model,
+            mime_type: res.json?.data?.[0]?.mime_type,
+            b64_length: res.json?.data?.[0]?.b64_json?.length || 0,
+            b64_preview: (res.json?.data?.[0]?.b64_json || '').slice(0, 80) + '...'
+          })
+        }]
+      });
+    }
+
+    if (toolName === 'gateway_embed') {
+      const res = await routeEmbeddings({ env, input: String(args.text || '') });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Embedding error');
+      const vec = res.json?.data?.[0]?.embedding || [];
+      return rpcResult(id, {
+        content: [{ type: 'text', text: JSON.stringify({ provider: res.provider, model: res.model, dimensions: vec.length, sample: vec.slice(0, 6) }) }]
+      });
+    }
+
+    if (toolName === 'gateway_structured_json') {
+      const res = await executeStructuredJson({
+        env,
+        ctx,
+        payload: { model: 'agent', messages: [{ role: 'user', content: String(args.prompt || '') }] },
+        forcedGroup: 'agent',
+        schema: args.schema || null
+      });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Structured JSON error');
+      return rpcResult(id, {
+        content: [{ type: 'text', text: JSON.stringify(res.parsed, null, 2) }]
+      });
+    }
+
+    return rpcError(id, -32601, `Unknown tool: ${toolName}`);
+  }
+
+  return rpcError(id, -32601, `Method not found: ${method}`);
+}

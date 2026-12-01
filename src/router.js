@@ -1,0 +1,905 @@
+import {
+  GROUPS,
+  MODEL_ALIASES,
+  PROVIDER_META,
+  VISION_CANDIDATES,
+  EMBEDDING_CANDIDATES,
+  AUDIO_CANDIDATES,
+  TTS_CANDIDATES,
+  WEAK_TOOL_MODELS,
+  getModelMaxContext,
+  getModelMaxInputTokens,
+  isVisionModel
+} from './config.js';
+import {
+  pickAvailableKeys,
+  markKeyResult,
+  getDynamicCatalog,
+  isModelDead,
+  markModelDead,
+  getSessionPin,
+  setSessionPin,
+  clearSessionPin,
+  recordModelPerf,
+  getModelPerfScore
+} from './state.js';
+import {
+  callChatProvider,
+  callImageProvider,
+  callVideoProvider,
+  callEmbeddingsProvider,
+  callAudioTranscription,
+  callTTSProvider
+} from './providers.js';
+import { syncDynamicCatalog } from './sync.js';
+import { applyLoopGuard, scrubPayloadSecrets } from './guardrails.js';
+import { emitAlert } from './alerts.js';
+import {
+  applyQuotaSaver,
+  recordQuotaUsage,
+  recordAnalytics,
+  recordBudgetUsage,
+  getBudgetStatus,
+  shouldDowngradeModel,
+  isWorkersAISoftCapped,
+  markWorkersAIExhausted,
+  getQuotaSnapshot
+} from './quota.js';
+
+function parseRetryAfter(headers) {
+  if (!headers || typeof headers.get !== 'function') return null;
+  const val = headers.get('retry-after');
+  if (!val) return null;
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+export function analyzeRequestIntent(payload, group) {
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  let hasImages = false;
+  let approxChars = 0;
+
+  for (const m of messages) {
+    if (typeof m.content === 'string') {
+      approxChars += m.content.length;
+    } else if (Array.isArray(m.content)) {
+      for (const p of m.content) {
+        if (p?.type === 'image_url' || p?.type === 'image') hasImages = true;
+        if (typeof p?.text === 'string') approxChars += p.text.length;
+      }
+    }
+    if (Array.isArray(m.tool_calls)) approxChars += JSON.stringify(m.tool_calls).length;
+  }
+
+  const tools = Array.isArray(payload?.tools) ? payload.tools : [];
+  const hasTools = tools.length > 0;
+  if (hasTools) approxChars += JSON.stringify(tools).length;
+
+  const estimatedTokens = Math.ceil(approxChars / 3.8);
+  const maxTokens = Number(payload?.max_tokens || payload?.max_completion_tokens || 0);
+  const isLightweight = !hasTools && !hasImages && estimatedTokens < 900 && maxTokens > 0 && maxTokens <= 512;
+
+  // PHASE 3: Task complexity scoring (0-100)
+  let complexityScore = 0;
+  if (hasTools) complexityScore += 30;
+  if (hasImages) complexityScore += 20;
+  if (estimatedTokens > 5000) complexityScore += 25;
+  else if (estimatedTokens > 2000) complexityScore += 15;
+  else if (estimatedTokens > 500) complexityScore += 5;
+  if (maxTokens > 4096) complexityScore += 15;
+  else if (maxTokens > 1024) complexityScore += 5;
+  if (tools.length > 3) complexityScore += 10;
+  complexityScore = Math.min(100, complexityScore);
+
+  // PHASE 3: Determine model tier preference
+  const modelTier = complexityScore < 20 ? 'fast' : (complexityScore < 50 ? 'balanced' : 'powerful');
+
+  return { estimatedTokens, hasImages, hasTools, isLightweight, group, complexityScore, modelTier };
+}
+
+function candidateMatchesIntent(cand, intent, minContextOverride = 0) {
+  const meta = PROVIDER_META[cand.provider];
+  if (!meta) return false;
+  if (isModelDead(cand.provider, cand.model)) return false;
+
+  if (intent.hasImages && !isVisionModel(cand.provider, cand.model)) {
+    return false;
+  }
+  if (intent.hasTools) {
+    if (meta.supportsTools === false) return false;
+    if (WEAK_TOOL_MODELS.has(cand.model)) return false;
+  }
+
+  const requiredInput = Math.max(
+    minContextOverride,
+    intent.estimatedTokens + 512
+  );
+  if (getModelMaxInputTokens(cand.provider, cand.model) < requiredInput) {
+    return false;
+  }
+  return true;
+}
+
+export function isAutoModeRequest(requestedModel, forcedGroup = null) {
+  if (forcedGroup === 'auto') return true;
+  if (forcedGroup && GROUPS[forcedGroup]) return false;
+  const raw = String(requestedModel || '').trim().toLowerCase();
+  if (!raw) return true;
+  return MODEL_ALIASES[raw] === 'auto' || raw === 'auto' || raw === 'default';
+}
+
+export function classifyAutoTask(payload, intent) {
+  if (intent?.hasImages) {
+    return { group: 'agent', reason: 'multimodal_vision' };
+  }
+
+  const msgs = Array.isArray(payload?.messages) ? payload.messages : [];
+  const lastUser = [...msgs].reverse().find(m => m.role === 'user');
+  const lastText = typeof lastUser?.content === 'string'
+    ? lastUser.content
+    : Array.isArray(lastUser?.content)
+      ? lastUser.content.map(p => p?.text || '').join('\n')
+      : '';
+  const trimmed = lastText.trim();
+  const lower = trimmed.toLowerCase();
+
+  // Check for coding signals in prompt or active tool results
+  const hasCodeFence = /```/.test(lastText);
+  const hasCodeFiles = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cpp|c|h|cs|rb|php|sql|css|scss|html|sh|yaml|yml|toml)\b/i.test(lastText);
+  const hasCodeKeywords = /\b(code|coding|function|class|method|bug|debug|fix|error|exception|traceback|stack\s*trace|refactor|implement|typescript|javascript|python|golang|rust|react|node|sql|regex|api|endpoint|compile|build|git|unit\s*test|test\s*case|patch|diff|syntax|worker|script)\b/i.test(lastText);
+  const toolNames = Array.isArray(payload?.tools) ? payload.tools.map(t => t.function?.name || t.name || '').join(' ') : '';
+  const hasCodingTools = /\b(edit_file|write_file|apply_patch|bash|run_command|execute_command|compile|test)\b/i.test(toolNames)
+    && /\b(file|code|edit|write|patch|fix|implement|refactor|run|test|error)\b/i.test(lower);
+
+  if (hasCodeFence || hasCodeFiles || hasCodeKeywords || hasCodingTools) {
+    return { group: 'coding', reason: hasCodeFence ? 'code_block' : 'coding_task' };
+  }
+
+  // Check for fast text transformations or short greetings (no tools or tiny prompt)
+  const isShortGreeting = trimmed.length > 0 && trimmed.length <= 40
+    && /^(hi|hello|hey|yo|sup|ok|okay|thanks|thank you|good morning|good evening|test|ready|ping)[!?. ]*$/i.test(trimmed);
+  const isFastTextTask = /\b(summarize|summary|tl;dr|tldr|translate|translation|rewrite|paraphrase|proofread|grammar|spellcheck|bullet\s*points|classify|extract\s+keywords)\b/i.test(lower);
+  if (isShortGreeting || (isFastTextTask && !intent?.hasTools && (intent?.estimatedTokens || 0) < 4000)) {
+    return { group: 'text', reason: isShortGreeting ? 'short_greeting' : 'fast_text' };
+  }
+
+  // Check for agentic / planning / MCP / structured reasoning tasks
+  const hasAgentKeywords = /\b(plan|architect|architecture|strategy|research|analyze|compare|investigate|workflow|step[- ]by[- ]step|mcp|status|noveland|novel|check\s+my)\b/i.test(lower);
+  if (intent?.hasTools || payload?.response_format || hasAgentKeywords || (intent?.estimatedTokens || 0) > 12000) {
+    return { group: 'agent', reason: intent?.hasTools ? 'agent_tools' : 'reasoning_plan' };
+  }
+
+  return { group: 'assistant', reason: 'general_assistant' };
+}
+
+export function resolveCandidates(requestedModel, forcedGroup = null, intent = null, payloadForAuto = null) {
+  const raw = String(requestedModel || '').trim();
+  let autoDecision = null;
+  let groupKey = (forcedGroup && forcedGroup !== 'auto')
+    ? forcedGroup
+    : (GROUPS[raw] ? raw : (MODEL_ALIASES[raw] || MODEL_ALIASES[raw.toLowerCase()]));
+
+  if (isAutoModeRequest(requestedModel, forcedGroup) || groupKey === 'auto') {
+    autoDecision = classifyAutoTask(payloadForAuto || { messages: [] }, intent || { estimatedTokens: 0, hasImages: false, hasTools: false });
+    groupKey = autoDecision.group;
+  }
+
+  if (groupKey && GROUPS[groupKey]) {
+    const dyn = getDynamicCatalog();
+    const base = [];
+
+    if (intent?.hasImages) {
+      for (const vc of VISION_CANDIDATES) base.push(vc);
+    }
+
+    if (groupKey === 'coding' && intent?.isLightweight) {
+      // Fast-path for short coding tasks (commit messages, grep summaries, quick questions)
+      base.push(
+        { provider: 'groq', model: 'qwen/qwen3.8-27b' },
+        { provider: 'workers_ai', model: '@cf/qwen/qwen2.5-coder-32b-instruct' }
+      );
+    }
+
+    for (const c of GROUPS[groupKey].candidates) {
+      if (!base.some(b => b.provider === c.provider && b.model === c.model)) base.push(c);
+    }
+
+    const autoList = dyn.discoveredByGroup?.[groupKey] || [];
+    for (const c of autoList.slice(0, 6)) {
+      if (!base.some(m => m.provider === c.provider && m.model === c.model)) base.push(c);
+    }
+
+    if (groupKey === 'coding' || groupKey === 'agent' || groupKey === 'assistant' || groupKey === 'text') {
+      for (const id of dyn.discoveredFreeModels?.xkiro?.slice(0, 2) || []) {
+        if (!base.some(c => c.provider === 'xkiro' && c.model === id)) base.push({ provider: 'xkiro', model: id });
+      }
+      for (const id of dyn.discoveredFreeModels?.openrouter?.slice(0, 2) || []) {
+        if (!base.some(c => c.provider === 'openrouter' && c.model === id)) base.push({ provider: 'openrouter', model: id });
+      }
+    }
+
+    const filtered = intent
+      ? base.filter(c => candidateMatchesIntent(c, intent))
+      : base.filter(c => !isModelDead(c.provider, c.model));
+
+    const finalPool = filtered.length ? filtered : base.filter(c => !isModelDead(c.provider, c.model));
+
+    // Adaptive EWMA sort among candidates that have runtime latency telemetry
+    const scored = finalPool.map((c, idx) => ({
+      c,
+      idx,
+      score: getModelPerfScore(c.provider, c.model)
+    }));
+    scored.sort((a, b) => {
+      if (a.score !== null && b.score !== null) return b.score - a.score;
+      return a.idx - b.idx;
+    });
+
+    return {
+      group: groupKey,
+      autoMode: Boolean(autoDecision),
+      autoReason: autoDecision?.reason || null,
+      candidates: scored.map(s => s.c)
+    };
+  }
+
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const prov = raw.slice(0, colonIdx);
+    const mod = raw.slice(colonIdx + 1);
+    if (PROVIDER_META[prov]) {
+      return {
+        group: 'direct',
+        candidates: [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates.filter(c => !isModelDead(c.provider, c.model))]
+      };
+    }
+  }
+
+  const slashIdx = raw.indexOf('/');
+  if (slashIdx > 0) {
+    const prov = raw.slice(0, slashIdx);
+    const mod = raw.slice(slashIdx + 1);
+    if (PROVIDER_META[prov] && prov !== 'openrouter') {
+      return {
+        group: 'direct',
+        candidates: [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates]
+      };
+    }
+  }
+
+  if (raw.endsWith(':free')) {
+    return {
+      group: 'openrouter-free',
+      candidates: [
+        { provider: 'openrouter', model: raw },
+        { provider: 'xkiro', model: raw },
+        ...GROUPS.assistant.candidates.filter(c => !isModelDead(c.provider, c.model))
+      ]
+    };
+  }
+  if (/coder|code|codestral|deepseek|claude|opus/i.test(raw)) {
+    return resolveCandidates('coding', 'coding', intent);
+  }
+
+  return resolveCandidates('assistant', 'assistant', intent);
+}
+
+export async function routeChatCompletion({
+  env,
+  ctx,
+  payload,
+  forcedGroup = null,
+  sessionKey = null,
+  noRedact = false,
+  timeoutMs = 20000
+}) {
+  const loopRes = applyLoopGuard(payload);
+  const scrubRes = noRedact ? { payload: loopRes.payload, redactedCount: 0 } : scrubPayloadSecrets(loopRes.payload);
+  const safePayload = scrubRes.payload;
+
+  const isAuto = isAutoModeRequest(safePayload?.model, forcedGroup);
+  const preIntent = analyzeRequestIntent(safePayload, isAuto ? 'auto' : (forcedGroup || safePayload?.model || 'assistant'));
+  const autoDecision = isAuto ? classifyAutoTask(safePayload, preIntent) : null;
+  const effectiveForcedGroup = autoDecision ? autoDecision.group : (forcedGroup === 'auto' ? null : forcedGroup);
+  const preGroup = effectiveForcedGroup || (GROUPS[safePayload?.model] ? safePayload.model : MODEL_ALIASES[safePayload?.model] || 'assistant');
+  const intent = { ...preIntent, group: preGroup };
+  const saverRes = applyQuotaSaver(safePayload, preGroup, intent, GROUPS[preGroup]?.defaultMaxTokens || 4096);
+  const savedPayload = saverRes.payload;
+
+  const { group, candidates } = resolveCandidates(savedPayload.model, effectiveForcedGroup, intent, savedPayload);
+
+  // PHASE 6 (Option E): Check for active A/B test for this group
+  // (A/B test selection is done via /v1/admin/ab-tests endpoint, not auto-applied to routing)
+  const attempts = [];
+
+  // Scope sticky pin by resolved group so switching tasks in auto mode switches models cleanly
+  const scopedSessionKey = sessionKey ? `${sessionKey}:${group}` : null;
+
+  // Apply sticky session pin if healthy & compatible with current request intent
+  const orderedCandidates = [...candidates];
+  if (isWorkersAISoftCapped()) {
+    // Preserve remaining Workers AI Neurons as emergency reserve by moving workers_ai behind external pools
+    orderedCandidates.sort((a, b) => (a.provider === 'workers_ai' ? 1 : 0) - (b.provider === 'workers_ai' ? 1 : 0));
+  }
+  const pin = getSessionPin(scopedSessionKey);
+  if (pin && group !== 'direct' && candidateMatchesIntent({ provider: pin.provider, model: pin.model }, intent)) {
+    const existingIdx = orderedCandidates.findIndex(c => c.provider === pin.provider && c.model === pin.model);
+    if (existingIdx > 0) {
+      const [pinned] = orderedCandidates.splice(existingIdx, 1);
+      orderedCandidates.unshift(pinned);
+    } else if (existingIdx === -1) {
+      orderedCandidates.unshift({ provider: pin.provider, model: pin.model });
+    }
+  }
+
+  let workingPayload = savedPayload;
+  let minContextNeeded = 0;
+  const effectiveTimeout = savedPayload.stream ? Math.min(timeoutMs, 10000) : timeoutMs;
+  const cappedCandidates = orderedCandidates.slice(0, 12);
+
+  for (let candIdx = 0; candIdx < cappedCandidates.length; candIdx++) {
+    const cand = cappedCandidates[candIdx];
+    if (minContextNeeded > 0 && getModelMaxContext(cand.provider, cand.model) < minContextNeeded) {
+      continue;
+    }
+
+    // PHASE 3: Budget check (dry check - don't record usage yet)
+    const bStatus = getBudgetStatus(cand.provider);
+    const provBudget = bStatus.providers?.[cand.provider];
+    if (provBudget?.daily?.limit > 0 && provBudget.daily.used >= provBudget.daily.limit) {
+      attempts.push({ provider: cand.provider, model: cand.model, skipped: 'budget_exceeded', reason: 'daily_budget_exceeded' });
+      continue;
+    }
+
+    const keySlots = pickAvailableKeys(env, cand.provider);
+    if (!keySlots.length) {
+      attempts.push({ provider: cand.provider, model: cand.model, skipped: 'no_available_keys' });
+      continue;
+    }
+
+    // If this is the pinned session candidate, prioritize the pinned key slot first
+    if (pin && pin.provider === cand.provider && pin.model === cand.model) {
+      const pinPos = keySlots.findIndex(s => s.index === pin.slotIndex);
+      if (pinPos > 0) {
+        const [s] = keySlots.splice(pinPos, 1);
+        keySlots.unshift(s);
+      }
+    }
+
+    const maxKeysForProvider = candIdx === 0 ? Math.min(keySlots.length, 2) : 1;
+    const candTimeout = Math.min(
+      effectiveTimeout,
+      PROVIDER_META[cand.provider]?.timeoutMs || effectiveTimeout
+    );
+    for (let k = 0; k < maxKeysForProvider; k++) {
+      const slot = keySlots[k];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), candTimeout);
+      const startedAt = Date.now();
+      try {
+        let res = await callChatProvider({
+          env,
+          provider: cand.provider,
+          model: cand.model,
+          key: slot.key,
+          payload: workingPayload,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        let latencyMs = Date.now() - startedAt;
+
+        // Feature #7: Automated 400 / 413 recovery
+        if (!res.ok && (res.status === 400 || res.status === 413)) {
+          const errStr = String(res.error || '').toLowerCase();
+          const isRateOrIpmLimit = /itpm|tokens per minute|rate|classic api|payload too large/i.test(errStr);
+          const isTrueContextLimit = /context length|maximum context|exceeds the context|context_length_exceeded/i.test(errStr);
+          if (isTrueContextLimit && !isRateOrIpmLimit) {
+            minContextNeeded = Math.max(minContextNeeded, getModelMaxContext(cand.provider, cand.model) + 1);
+            attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'skip_small_context' });
+            break;
+          }
+          if (res.status === 413 || isRateOrIpmLimit) {
+            attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'failover_itpm_limit' });
+            break;
+          }
+          if (!workingPayload._stripOptional) {
+            workingPayload = { ...workingPayload, _stripOptional: true };
+            const retryCtrl = new AbortController();
+            const retryTimer = setTimeout(() => retryCtrl.abort(), candTimeout);
+            const retryStart = Date.now();
+            res = await callChatProvider({
+              env,
+              provider: cand.provider,
+              model: cand.model,
+              key: slot.key,
+              payload: workingPayload,
+              signal: retryCtrl.signal
+            });
+            clearTimeout(retryTimer);
+            latencyMs = Date.now() - retryStart;
+          }
+        }
+
+        // Defensive: reasoning-only responses (empty content, finish_reason=length) happen when a
+        // small max_tokens budget is fully consumed by reasoning tokens. Retry once with a larger
+        // budget so clients never receive an empty reply.
+        if (res.ok && !res.stream && !workingPayload._tokenRetry) {
+          const flowMsg = res.json?.choices?.[0]?.message || {};
+          const flowFinish = res.json?.choices?.[0]?.finish_reason;
+          const hasReasoning = typeof flowMsg.reasoning === 'string' && flowMsg.reasoning.length > 0;
+          const hasContent = typeof flowMsg.content === 'string' && flowMsg.content.trim().length > 0;
+          const hasToolCalls = Array.isArray(flowMsg.tool_calls) && flowMsg.tool_calls.length > 0;
+          if (!hasContent && !hasToolCalls && hasReasoning && flowFinish === 'length') {
+            const bumped = Math.min(Math.max(Number(workingPayload.max_tokens || 0) * 4, 1024), 8192);
+            attempts.push({ provider: cand.provider, model: cand.model, recovery: 'reasoning_only_retry', from: workingPayload.max_tokens, to: bumped });
+            workingPayload = { ...workingPayload, max_tokens: bumped, _tokenRetry: true };
+            const retryCtrl2 = new AbortController();
+            const retryTimer2 = setTimeout(() => retryCtrl2.abort(), candTimeout);
+            const retryStart2 = Date.now();
+            res = await callChatProvider({
+              env, provider: cand.provider, model: cand.model, key: slot.key,
+              payload: workingPayload, signal: retryCtrl2.signal
+            });
+            clearTimeout(retryTimer2);
+            latencyMs = Date.now() - retryStart2;
+          }
+        }
+
+        if (res.ok) {
+          markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
+          recordModelPerf(cand.provider, cand.model, { ok: true, latencyMs });
+          recordQuotaUsage(env, ctx, {
+            provider: cand.provider,
+            slotIndex: slot.index,
+            headers: res.headers,
+            usage: res.json?.usage,
+            model: cand.model
+          });
+          recordAnalytics(cand.provider, slot.index, {
+            ok: true,
+            latencyMs,
+            tokens: res.json?.usage?.total_tokens || 0
+          });
+          recordBudgetUsage(cand.provider, res.json?.usage?.total_tokens || 1);
+          if (cand.provider === 'workers_ai') {
+            const qSnap = getQuotaSnapshot();
+            if (qSnap.workersAiNeuronsToday >= qSnap.workersAiSoftCap * 0.9) {
+              emitAlert(ctx, 'workers_ai_softcap', 'Workers AI Neurons approaching daily soft cap', {
+                neuronsToday: qSnap.workersAiNeuronsToday,
+                softCap: qSnap.workersAiSoftCap
+              });
+            }
+          }
+          setSessionPin(scopedSessionKey, cand.provider, cand.model, slot.index);
+          return {
+            ok: true,
+            group,
+            autoMode: isAuto,
+            autoTask: isAuto ? group : null,
+            autoReason: autoDecision?.reason || null,
+            provider: cand.provider,
+            model: cand.model,
+            latencyMs,
+            intent,
+            quotaSavedTokens: saverRes.savedTokens,
+            clampedMaxTokens: saverRes.clampedMaxTokens,
+            redactedCount: scrubRes.redactedCount,
+            loopDetected: loopRes.loopDetected,
+            stickyHit: Boolean(pin && pin.provider === cand.provider && pin.model === cand.model),
+            attempts,
+            ...res
+          };
+        }
+
+        recordModelPerf(cand.provider, cand.model, { ok: false, latencyMs });
+        const retryAfterSec = parseRetryAfter(res.headers);
+        markKeyResult(cand.provider, slot.index, {
+          ok: false,
+          status: res.status,
+          error: res.error,
+          latencyMs,
+          retryAfterSec
+        });
+        recordAnalytics(cand.provider, slot.index, {
+          ok: false,
+          latencyMs,
+          tokens: 0,
+          error: res.error
+        });
+        attempts.push({
+          provider: cand.provider,
+          model: cand.model,
+          slot: slot.index,
+          status: res.status,
+          error: String(res.error || '').slice(0, 140)
+        });
+
+        if (pin && pin.provider === cand.provider && pin.model === cand.model) {
+          clearSessionPin(scopedSessionKey);
+        }
+
+        if (res.status === 401 || res.status === 402) {
+          emitAlert(
+            ctx,
+            `key_err:${cand.provider}:${slot.index}:${res.status}`,
+            `Provider key ${cand.provider}#${slot.index} returned HTTP ${res.status}`,
+            { provider: cand.provider, model: cand.model, slot: slot.index, status: res.status, error: String(res.error || '').slice(0, 160) }
+          );
+        }
+
+        if (res.status === 404 || res.status === 410) {
+          const heal = markModelDead(env, cand.provider, cand.model, res.status, res.error)
+            .then(() => syncDynamicCatalog(env));
+          if (ctx?.waitUntil) ctx.waitUntil(heal);
+          break;
+        }
+        if (cand.provider.startsWith('workers_ai') && /4006|daily free allocation/i.test(String(res.error || ''))) {
+          markWorkersAIExhausted();
+          break;
+        }
+        // Upstream overload/bad-gateway/service-unavailable affects all keys on the endpoint; fail over immediately.
+        if (res.status === 502 || res.status === 503 || res.status === 529) {
+          break;
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        const msg = err?.name === 'AbortError' ? 'TIMEOUT' : (err?.message || 'FETCH_ERROR');
+        recordModelPerf(cand.provider, cand.model, { ok: false, latencyMs });
+        markKeyResult(cand.provider, slot.index, { ok: false, status: 0, error: msg, latencyMs });
+        recordAnalytics(cand.provider, slot.index, {
+          ok: false,
+          latencyMs,
+          tokens: 0,
+          error: msg
+        });
+        attempts.push({
+          provider: cand.provider,
+          model: cand.model,
+          slot: slot.index,
+          status: 0,
+          error: msg
+        });
+        if (pin && pin.provider === cand.provider && pin.model === cand.model) {
+          clearSessionPin(scopedSessionKey);
+        }
+        // Endpoint hung/timed out; don't burn a second key waiting another full timeout.
+        break;
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: 503,
+    group,
+    error: 'All configured providers for this group failed or are currently cooling down.',
+    attempts
+  };
+}
+
+export async function routeImageGeneration({ env, ctx, prompt, model = 'pics', size = '1024x1024', timeoutMs = 30000 }) {
+  const { candidates } = resolveCandidates('pics', 'pics');
+  const attempts = [];
+
+  for (const cand of candidates) {
+    if (model && model !== 'pics' && model !== 'pics/auto' && !MODEL_ALIASES[model] && cand.model !== model) {
+      const matchesExplicit = candidates.some(c => c.model === model);
+      if (matchesExplicit && cand.model !== model) continue;
+    }
+
+    const keySlots = pickAvailableKeys(env, cand.provider);
+    if (!keySlots.length) {
+      attempts.push({ provider: cand.provider, model: cand.model, skipped: 'no_available_keys' });
+      continue;
+    }
+
+    for (const slot of keySlots.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const startedAt = Date.now();
+      try {
+        const res = await callImageProvider({
+          env,
+          provider: cand.provider,
+          model: cand.model,
+          key: slot.key,
+          prompt,
+          size,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        if (res.ok) {
+          markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
+          return { ok: true, group: 'pics', provider: cand.provider, model: cand.model, latencyMs, attempts, json: res.json };
+        }
+        markKeyResult(cand.provider, slot.index, {
+          ok: false,
+          status: res.status,
+          error: res.error,
+          latencyMs,
+          retryAfterSec: parseRetryAfter(res.headers)
+        });
+        attempts.push({ provider: cand.provider, model: cand.model, status: res.status, error: String(res.error || '').slice(0, 140) });
+        if (res.status === 401 || res.status === 402) {
+          emitAlert(
+            ctx,
+            `key_err:${cand.provider}:${slot.index}:${res.status}`,
+            `Provider key ${cand.provider}#${slot.index} returned HTTP ${res.status}`,
+            { provider: cand.provider, model: cand.model, slot: slot.index, status: res.status, error: String(res.error || '').slice(0, 160) }
+          );
+        }
+
+        if (res.status === 404 || res.status === 410) {
+          const heal = markModelDead(env, cand.provider, cand.model, res.status, res.error)
+            .then(() => syncDynamicCatalog(env));
+          if (ctx?.waitUntil) ctx.waitUntil(heal);
+          break;
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        markKeyResult(cand.provider, slot.index, { ok: false, status: 0, error: err.message, latencyMs });
+        attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: 503,
+    group: 'pics',
+    error: 'All image generation providers failed or are out of quota.',
+    attempts
+  };
+}
+
+export async function routeVideoGeneration({ env, prompt, timeoutMs = 30000 }) {
+  const candidates = GROUPS.video.candidates;
+  const attempts = [];
+
+  for (const cand of candidates) {
+    const keySlots = pickAvailableKeys(env, cand.provider);
+    if (!keySlots.length) continue;
+
+    for (const slot of keySlots.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const startedAt = Date.now();
+      try {
+        const res = await callVideoProvider({
+          provider: cand.provider,
+          model: cand.model,
+          key: slot.key,
+          prompt,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        if (res.ok) {
+          markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
+          return { ok: true, group: 'video', provider: cand.provider, model: cand.model, latencyMs, attempts, json: res.json };
+        }
+        markKeyResult(cand.provider, slot.index, {
+          ok: false,
+          status: res.status,
+          error: res.error,
+          latencyMs,
+          retryAfterSec: parseRetryAfter(res.headers)
+        });
+        attempts.push({ provider: cand.provider, model: cand.model, status: res.status, error: String(res.error || '').slice(0, 140) });
+      } catch (err) {
+        clearTimeout(timer);
+        markKeyResult(cand.provider, slot.index, { ok: false, status: 0, error: err.message, latencyMs: Date.now() - startedAt });
+        attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: 503,
+    group: 'video',
+    error: 'No active video-generation quota is currently available across configured keys (Gemini omni/video returned 429 quota exceeded; add a funded/trial Veo/Runway/Kling/Together video key to enable live video rendering).',
+    attempts
+  };
+}
+
+export async function routeEmbeddings({ env, input, model = null, timeoutMs = 20000 }) {
+  const candidates = model && EMBEDDING_CANDIDATES.some(c => c.model === model)
+    ? EMBEDDING_CANDIDATES.filter(c => c.model === model)
+    : EMBEDDING_CANDIDATES;
+  const attempts = [];
+
+  for (const cand of candidates) {
+    const keySlots = pickAvailableKeys(env, cand.provider);
+    if (!keySlots.length) continue;
+
+    for (const slot of keySlots.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const startedAt = Date.now();
+      try {
+        const res = await callEmbeddingsProvider({
+          env,
+          provider: cand.provider,
+          model: cand.model,
+          key: slot.key,
+          input,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        if (res.ok) {
+          markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
+          return { ok: true, provider: cand.provider, model: cand.model, latencyMs, json: res.json };
+        }
+        markKeyResult(cand.provider, slot.index, { ok: false, status: res.status, error: res.error, latencyMs });
+        attempts.push({ provider: cand.provider, model: cand.model, status: res.status, error: String(res.error || '').slice(0, 140) });
+      } catch (err) {
+        clearTimeout(timer);
+        attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
+      }
+    }
+  }
+
+  return { ok: false, status: 503, error: 'All embedding providers failed.', attempts };
+}
+
+export async function routeAudioTranscription({ env, formData, audioBytes, timeoutMs = 30000 }) {
+  const attempts = [];
+  for (const cand of AUDIO_CANDIDATES) {
+    const keySlots = pickAvailableKeys(env, cand.provider);
+    if (!keySlots.length) continue;
+
+    for (const slot of keySlots.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const startedAt = Date.now();
+      try {
+        const res = await callAudioTranscription({
+          env,
+          provider: cand.provider,
+          model: cand.model,
+          key: slot.key,
+          formData,
+          audioBytes,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        if (res.ok) {
+          markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
+          return { ok: true, provider: cand.provider, model: cand.model, latencyMs, json: res.json };
+        }
+        markKeyResult(cand.provider, slot.index, { ok: false, status: res.status, error: res.error, latencyMs });
+        attempts.push({ provider: cand.provider, model: cand.model, status: res.status, error: String(res.error || '').slice(0, 140) });
+      } catch (err) {
+        clearTimeout(timer);
+        attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
+      }
+    }
+  }
+
+  return { ok: false, status: 503, error: 'All audio transcription providers failed.', attempts };
+}
+
+export async function routeParallelRace({ env, ctx, payload, forcedGroup = null, sessionKey = null, noRedact = false, timeoutMs = 15000 }) {
+  const loopRes = applyLoopGuard(payload);
+  const scrubRes = noRedact ? { payload: loopRes.payload, redactedCount: 0 } : scrubPayloadSecrets(loopRes.payload);
+  const safePayload = scrubRes.payload;
+  const isAuto = isAutoModeRequest(safePayload?.model, forcedGroup);
+  const preIntent = analyzeRequestIntent(safePayload, isAuto ? 'auto' : (forcedGroup || 'coding'));
+  const autoDecision = isAuto ? classifyAutoTask(safePayload, preIntent) : null;
+  const effectiveForcedGroup = autoDecision ? autoDecision.group : (forcedGroup === 'auto' ? null : forcedGroup);
+  const preGroup = effectiveForcedGroup || (GROUPS[safePayload?.model] ? safePayload.model : MODEL_ALIASES[safePayload?.model] || 'coding');
+  const intent = { ...preIntent, group: preGroup };
+  const { group, candidates } = resolveCandidates(safePayload.model, effectiveForcedGroup, intent, safePayload);
+
+  // Pick up to 2 distinct providers with available keys
+  const racers = [];
+  const seenProv = new Set();
+  for (const cand of candidates) {
+    if (seenProv.has(cand.provider)) continue;
+    const slots = pickAvailableKeys(env, cand.provider);
+    if (!slots.length) continue;
+    seenProv.add(cand.provider);
+    racers.push({ cand, slot: slots[0] });
+    if (racers.length === 2) break;
+  }
+
+  if (racers.length < 2) {
+    return routeChatCompletion({ env, ctx, payload, forcedGroup, sessionKey, noRedact, timeoutMs });
+  }
+
+  const controllers = racers.map(() => new AbortController());
+  const timers = controllers.map(c => setTimeout(() => c.abort(), timeoutMs));
+
+  const racePromises = racers.map(async ({ cand, slot }, idx) => {
+    const startedAt = Date.now();
+    const res = await callChatProvider({
+      env,
+      provider: cand.provider,
+      model: cand.model,
+      key: slot.key,
+      payload: safePayload,
+      signal: controllers[idx].signal
+    });
+    clearTimeout(timers[idx]);
+    const latencyMs = Date.now() - startedAt;
+    if (!res.ok) {
+      markKeyResult(cand.provider, slot.index, { ok: false, status: res.status, error: res.error, latencyMs });
+      recordModelPerf(cand.provider, cand.model, { ok: false, latencyMs });
+      throw new Error(`${cand.provider}:${res.status}`);
+    }
+    return { idx, cand, slot, latencyMs, res };
+  });
+
+  try {
+    const winner = await Promise.any(racePromises);
+    controllers.forEach((c, i) => {
+      clearTimeout(timers[i]);
+      if (i !== winner.idx) c.abort();
+    });
+    markKeyResult(winner.cand.provider, winner.slot.index, { ok: true, status: 200, latencyMs: winner.latencyMs });
+    recordModelPerf(winner.cand.provider, winner.cand.model, { ok: true, latencyMs: winner.latencyMs });
+    setSessionPin(sessionKey, winner.cand.provider, winner.cand.model, winner.slot.index);
+    return {
+      ok: true,
+      group,
+      autoMode: isAuto,
+      autoTask: isAuto ? group : null,
+      autoReason: autoDecision?.reason || null,
+      provider: winner.cand.provider,
+      model: winner.cand.model,
+      latencyMs: winner.latencyMs,
+      intent,
+      raceWinner: true,
+      redactedCount: scrubRes.redactedCount,
+      loopDetected: loopRes.loopDetected,
+      attempts: [],
+      ...winner.res
+    };
+  } catch {
+    timers.forEach(clearTimeout);
+    return routeChatCompletion({ env, ctx, payload, forcedGroup, sessionKey, noRedact, timeoutMs });
+  }
+}
+
+export async function routeTTS({ env, input, voice = 'autumn', timeoutMs = 20000 }) {
+  const attempts = [];
+  for (const cand of TTS_CANDIDATES) {
+    const keySlots = pickAvailableKeys(env, cand.provider);
+    if (!keySlots.length) continue;
+
+    for (const slot of keySlots.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const startedAt = Date.now();
+      try {
+        const res = await callTTSProvider({
+          env,
+          provider: cand.provider,
+          model: cand.model,
+          key: slot.key,
+          input,
+          voice,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const latencyMs = Date.now() - startedAt;
+        if (res.ok) {
+          markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
+          return { ok: true, provider: cand.provider, model: cand.model, latencyMs, body: res.body, contentType: res.contentType };
+        }
+        markKeyResult(cand.provider, slot.index, { ok: false, status: res.status, error: res.error, latencyMs });
+        attempts.push({ provider: cand.provider, model: cand.model, status: res.status, error: String(res.error || '').slice(0, 140) });
+      } catch (err) {
+        clearTimeout(timer);
+        attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
+      }
+    }
+  }
+  return { ok: false, status: 503, error: 'All TTS providers failed.', attempts };
+}

@@ -1,0 +1,1373 @@
+import { GROUPS, MODEL_ALIASES, getModelMaxContext } from './config.js';
+import {
+  getStatusSnapshot,
+  getDynamicCatalog,
+  hydrateFromKV,
+  setCustomProviderKeys,
+  getCustomKeysSnapshot,
+  isModelDead,
+  shouldAutoSyncCatalog,
+  recordTelemetry,
+  recordAuditLog,
+  recordSecurityAudit,
+  trackRequestForAnomaly,
+  getAnomalyReport,
+  getSecurityAuditLog,
+  createABTest,
+  getABTest,
+  listABTests,
+  selectABVariant,
+  recordABResult,
+  getABTestResults,
+  stopABTest,
+  verifyClientToken,
+  listVirtualTokens,
+  createVirtualToken,
+  revokeVirtualToken
+} from './state.js';
+import { anthropicToOpenAI, openAIToAnthropicResponse, openAIStreamToAnthropicStream } from './anthropic.js';
+import {
+  routeChatCompletion,
+  routeParallelRace,
+  routeImageGeneration,
+  routeVideoGeneration,
+  routeEmbeddings,
+  routeAudioTranscription,
+  routeTTS,
+  resolveCandidates
+} from './router.js';
+import { syncDynamicCatalog, hydrateCatalogFromCache } from './sync.js';
+import { renderDashboardHTML } from './dashboard.js';
+import { executeStructuredJson } from './structured.js';
+import { handleMCPRequest } from './mcp.js';
+import {
+  hydrateAlertsFromKV,
+  getAlertsConfigSnapshot,
+  saveAlertsConfig,
+  sendAlertNow,
+  sendQuotaExhaustionAlert,
+  sendProviderHealthAlert
+} from './alerts.js';
+import {
+  hydrateQuotaFromKV,
+  saveQuotaConfig,
+  getQuotaSnapshot,
+  getUsageAnalytics,
+  getProviderHealthReport,
+  checkExhaustionAlerts,
+  getAlertHistory,
+  recordAnalytics,
+  getAnalyticsHistory,
+  setProviderBudget,
+  recordBudgetUsage,
+  getBudgetStatus,
+  shouldDowngradeModel,
+  setGlobalDailyBudget,
+  getBudgetAlerts
+} from './quota.js';
+import {
+  hydrateSkillsAndMcpsFromKV,
+  listSkills,
+  getSkill,
+  saveSkill,
+  deleteSkill,
+  listRemoteMcps,
+  saveRemoteMcp,
+  deleteRemoteMcp
+} from './skills.js';
+import { runGatewayAgentLoop } from './agent.js';
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, x-session-id, x-opencode-session, x-no-redact, x-gateway-skill, x-gateway-race'
+};
+
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function computeSessionKey(request, body, forcedGroup = null) {
+  const groupHint = forcedGroup || body?.model || 'assistant';
+  const hdr = request.headers.get('x-session-id') || request.headers.get('x-opencode-session') || body?.user;
+  if (hdr) return `hdr:${groupHint}:${String(hdr).slice(0, 64)}`;
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  if (!msgs.length) return null;
+  const sys = body?.system ? JSON.stringify(body.system).slice(0, 300) : '';
+  const firstSys = msgs.find(m => m.role === 'system' || m.role === 'developer');
+  const firstUser = msgs.find(m => m.role === 'user');
+  const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t.name || t.function?.name || '').join(',') : '';
+  const sig = `${groupHint}|${sys}|${firstSys ? JSON.stringify(firstSys.content).slice(0, 300) : ''}|${firstUser ? JSON.stringify(firstUser.content).slice(0, 200) : ''}|${toolNames}`;
+  return `auto:${fnv1a(sig)}`;
+}
+
+async function readEdgeCache(cacheKeyUrl) {
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      const hit = await caches.default.match(new Request(cacheKeyUrl));
+      if (hit) return await hit.json();
+    }
+  } catch {}
+  return null;
+}
+
+// PHASE 5 (Option B): Semantic cache key generation
+// Creates a normalized cache key from the request payload for semantic matching
+function computeSemanticCacheKey(payload, group) {
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  // Normalize: lowercase, trim, collapse whitespace
+  const normalizedMsgs = messages.map(m => {
+    const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
+    return `${m.role}:${content.toLowerCase().replace(/\s+/g, ' ').trim()}`;
+  }).join('|');
+  const model = String(payload?.model || group || 'auto').toLowerCase();
+  const temp = payload?.temperature ?? 0.7;
+  // Only cache deterministic requests (temperature <= 0.3)
+  if (temp > 0.3) return null;
+  // Hash the normalized content
+  let hash = 0;
+  const str = `${model}|${normalizedMsgs}`;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash |= 0;
+  }
+  return `sem-cache:${group || 'auto'}:${(hash >>> 0).toString(36)}`;
+}
+
+// PHASE 5 (Option B): Check semantic cache
+async function readSemanticCache(cacheKey) {
+  if (!cacheKey) return null;
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      const hit = await caches.default.match(new Request(`https://ai-gateway.internal/sem-cache/${cacheKey}`));
+      if (hit) {
+        const data = await hit.json();
+        // Check TTL (5 minutes default)
+        if (Date.now() - (data._cachedAt || 0) < 300_000) {
+          return data;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+// PHASE 5 (Option B): Write semantic cache
+function writeSemanticCache(ctx, cacheKey, data) {
+  if (!cacheKey) return;
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      const cached = { ...data, _cachedAt: Date.now() };
+      const p = caches.default.put(
+        new Request(`https://ai-gateway.internal/sem-cache/${cacheKey}`),
+        new Response(JSON.stringify(cached), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' }
+        })
+      ).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p);
+    }
+  } catch {}
+}
+
+function writeEdgeCache(ctx, cacheKeyUrl, data) {
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      const p = caches.default.put(
+        new Request(cacheKeyUrl),
+        new Response(JSON.stringify(data), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' }
+        })
+      ).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p);
+    }
+  } catch {}
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...CORS_HEADERS,
+      ...extraHeaders
+    }
+  });
+}
+
+function authenticateRequest(request, env) {
+  const auth = request.headers.get('authorization') || '';
+  const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+  const xApiKey = (request.headers.get('x-api-key') || '').trim();
+  const token = bearer || xApiKey;
+  return verifyClientToken(token, env);
+}
+
+// PHASE 8: Generates a self-contained restorer that rebuilds the whole local project
+// from the Cloudflare backup on any machine.
+function renderRestoreScript(gatewayOrigin, isAdmin) {
+  const credBlock = isAdmin
+    ? `  // Cloudflare credentials (admin-only endpoint)
+  const creds = await fetchJson(origin + '/v1/admin/backup/credentials');
+  if (creds?.credentials) {
+    const c = creds.credentials;
+    secrets.cloudflare = {
+      accountId: c.accountId, apiToken: c.apiToken, globalApiKey: c.globalApiKey,
+      accessTokenId: '', accessClientId: '', accessClientSecret: ''
+    };
+    console.log('  cloudflare credentials restored');
+  }
+  const vault = await fetchJson(origin + '/v1/admin/backup/providers');
+  if (vault?.providers) { secrets.providers = vault.providers; console.log('  provider vault restored (' + Object.keys(vault.providers).length + ' providers)'); }`
+    : `  // NOTE: run with the ADMIN master token to also restore credentials + provider vault.
+  console.log('  (admin token not supplied — credentials and provider vault skipped)');`;
+
+  return `// Restore the whole gateway project from Cloudflare.
+// Run: node restore-from-cloudflare.mjs [outputDir] [gatewayToken]
+// Fetches: source tree, scripts, the deployable worker bundle, credentials, provider vault.
+import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const OUT = process.argv[2] || join(__dirname, 'ai-gateway');
+const TOKEN = process.argv[3] || process.env.GATEWAY_TOKEN || 'PASTE_YOUR_GATEWAY_TOKEN';
+const origin = '${gatewayOrigin}';
+
+async function fetchJson(url) {
+  const r = await fetch(url, { headers: { Authorization: 'Bearer ' + TOKEN } });
+  if (!r.ok) return null;
+  return await r.json();
+}
+async function fetchText(url) {
+  const r = await fetch(url, { headers: { Authorization: 'Bearer ' + TOKEN } });
+  if (!r.ok) throw new Error(url + ' -> HTTP ' + r.status);
+  return await r.text();
+}
+
+console.log('Restoring gateway project from ' + origin + ' into ' + OUT + '\\n');
+mkdirSync(join(OUT, 'src'), { recursive: true });
+mkdirSync(join(OUT, 'scripts'), { recursive: true });
+
+// 1. Manifest
+const m = (await fetchJson(origin + '/v1/admin/backup'))?.backup;
+if (!m) { console.error('No backup manifest found — run scripts/backup-to-cloudflare.mjs first.'); process.exit(1); }
+console.log('Backup from:', m.backedUpAt, '| files:', m.totalFiles, '\\n');
+
+// 2. Source tree + scripts
+let restored = 0;
+for (const [rel, meta] of Object.entries(m.files || {})) {
+  const content = await fetchText(origin + '/v1/admin/backup/' + rel);
+  writeFileSync(join(OUT, rel), content);
+  console.log('  ' + rel.padEnd(34) + String(meta.size).padStart(7) + ' bytes');
+  restored++;
+}
+
+// 3. Deployable worker bundle
+try {
+  const bundle = await fetchText(origin + '/v1/admin/backup/worker');
+  mkdirSync(join(OUT, '.deploy'), { recursive: true });
+  writeFileSync(join(OUT, '.deploy', 'worker-bundled.js'), bundle);
+  console.log('  .deploy/worker-bundled.js'.padEnd(36) + String(bundle.length).padStart(7) + ' bytes  <-- redeployable');
+  restored++;
+} catch {}
+
+// 4. Secrets file
+const secrets = {};
+${credBlock}
+if (Object.keys(secrets).length) {
+  secrets.gatewayToken = TOKEN;
+  writeFileSync(join(OUT, '.secrets.local.json'), JSON.stringify(secrets, null, 2));
+  console.log('  .secrets.local.json'.padEnd(36) + '(secrets restored)');
+}
+
+// 5. package.json so wrangler/npm work
+writeFileSync(join(OUT, 'package.json'), JSON.stringify({ name: 'ai-gateway', private: true, type: 'module', scripts: {
+  'backup': 'node scripts/backup-to-cloudflare.mjs',
+  'deploy': 'node scripts/deploy-cf.mjs'
+}}, null, 2));
+
+console.log('\\nRestored ' + restored + ' items to ' + OUT);
+console.log('Redeploy with:  node ' + join(OUT, '.deploy', 'worker-bundled.js') + '  -> PUT /workers/scripts/ai-gateway');
+`;
+}
+
+function buildModelsList() {
+  const created = Math.floor(Date.now() / 1000);
+  const items = [];
+  const seen = new Set();
+
+  items.push({
+    id: 'auto',
+    object: 'model',
+    created,
+    owned_by: 'gateway-auto',
+    description: 'Smart Auto-Router — automatically switches between coding, agent, assistant, text, and vision per query.',
+    section: 'Auto Mode',
+    context_length: 128000,
+    max_output_tokens: 16384
+  });
+  seen.add('auto');
+
+  for (const [groupId, group] of Object.entries(GROUPS)) {
+    items.push({
+      id: groupId,
+      object: 'model',
+      created,
+      owned_by: `gateway-group:${groupId}`,
+      description: group.description,
+      section: group.title,
+      context_length: 128000,
+      max_output_tokens: group.defaultMaxTokens || 8192
+    });
+    seen.add(groupId);
+
+    const { candidates } = resolveCandidates(groupId, groupId);
+    for (const c of candidates) {
+      const id = `${c.provider}:${c.model}`;
+      if (seen.has(id) || isModelDead(c.provider, c.model)) continue;
+      seen.add(id);
+      items.push({
+        id,
+        object: 'model',
+        created,
+        owned_by: c.provider,
+        group: groupId,
+        context_length: getModelMaxContext(c.provider, c.model),
+        max_output_tokens: group.defaultMaxTokens || 8192
+      });
+    }
+  }
+
+  const dyn = getDynamicCatalog();
+  for (const m of dyn.discoveredFreeModels?.openrouter || []) {
+    const id = `openrouter:${m}`;
+    if (!seen.has(id) && !isModelDead('openrouter', m)) {
+      seen.add(id);
+      items.push({ id, object: 'model', created, owned_by: 'openrouter', group: 'dynamic-free' });
+    }
+  }
+  for (const m of dyn.discoveredFreeModels?.xkiro || []) {
+    const id = `xkiro:${m}`;
+    if (!seen.has(id) && !isModelDead('xkiro', m)) {
+      seen.add(id);
+      items.push({ id, object: 'model', created, owned_by: 'xkiro', group: 'dynamic-free' });
+    }
+  }
+  // PHASE 7: Puter.js frontier models (curated top of a public 957-model catalogue)
+  const puterModels = dyn.puterModels || [];
+  for (const m of puterModels.slice(0, 80)) {
+    const id = `puter:${m}`;
+    if (!seen.has(id) && !isModelDead('puter', m)) {
+      seen.add(id);
+      items.push({ id, object: 'model', created, owned_by: 'puter', group: 'dynamic-free', description: 'Puter.js (User-Pays AI)' });
+    }
+  }
+
+  for (const sk of listSkills()) {
+    const id = `skill:${sk.id}`;
+    if (!seen.has(id)) {
+      seen.add(id);
+      items.push({ id, object: 'model', created, owned_by: 'gateway-skill', group: sk.group, description: sk.description });
+    }
+  }
+
+  return { object: 'list', data: items };
+}
+
+function applySkillToPayload(request, body, forcedGroup) {
+  const modelStr = String(body?.model || '');
+  const skillId = body?.skill
+    || request.headers.get('x-gateway-skill')
+    || (modelStr.startsWith('skill:') ? modelStr.slice(6) : null);
+  if (!skillId) return { body, forcedGroup, activeSkill: null };
+  const skill = getSkill(skillId);
+  if (!skill) return { body, forcedGroup, activeSkill: null };
+
+  const messages = [
+    { role: 'system', content: `[Active Skill: ${skill.name}]\n${skill.systemPrompt}` },
+    ...(body.messages || [])
+  ];
+  return {
+    body: { ...body, model: forcedGroup || skill.group, messages },
+    forcedGroup: forcedGroup || skill.group,
+    activeSkill: skill.id
+  };
+}
+
+async function handleChat(request, env, ctx, forcedGroup = null) {
+  let rawBody;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+
+  if (!Array.isArray(rawBody?.messages) || !rawBody.messages.length) {
+    return jsonResponse({ error: { message: 'messages array is required' } }, 400);
+  }
+
+  const skilled = applySkillToPayload(request, rawBody, forcedGroup);
+  const body = skilled.body;
+  forcedGroup = skilled.forcedGroup;
+
+  const sessionKey = computeSessionKey(request, body, forcedGroup);
+  const canCache = body.temperature === 0 && !body.stream && (!body.tools || !body.tools.length) && !body.no_cache;
+  const cacheKeyUrl = canCache
+    ? `https://ai-gateway.internal/resp-cache/v1/${fnv1a(JSON.stringify({ g: forcedGroup || body.model || 'assistant', m: body.messages, max: body.max_tokens || 0 }))}`
+    : null;
+
+  // PHASE 5 (Option B): Exact cache check
+  if (cacheKeyUrl) {
+    const cached = await readEdgeCache(cacheKeyUrl);
+    if (cached) {
+      recordTelemetry(env, ctx, { group: forcedGroup || 'assistant', ok: true, cacheHit: true, latencyMs: 1, usage: cached.usage });
+      return jsonResponse(cached, 200, {
+        'X-Gateway-Group': forcedGroup || String(body.model || 'assistant'),
+        'X-Gateway-Cache': 'HIT',
+        'X-Gateway-Session': sessionKey || 'none'
+      });
+    }
+  }
+
+  // PHASE 5 (Option B): Semantic cache check (temperature <= 0.3, no tools, no stream)
+  const semCacheKey = (!body.stream && (!body.tools || !body.tools.length) && !body.no_cache)
+    ? computeSemanticCacheKey(body, forcedGroup)
+    : null;
+  if (semCacheKey) {
+    const semCached = await readSemanticCache(semCacheKey);
+    if (semCached) {
+      const { _cachedAt, ...cachedData } = semCached;
+      recordTelemetry(env, ctx, { group: forcedGroup || 'assistant', ok: true, cacheHit: true, latencyMs: 1, usage: cachedData.usage });
+      return jsonResponse(cachedData, 200, {
+        'X-Gateway-Group': forcedGroup || String(body.model || 'assistant'),
+        'X-Gateway-Cache': 'SEMANTIC-HIT',
+        'X-Gateway-Session': sessionKey || 'none'
+      });
+    }
+  }
+
+  const noRedact = request.headers.get('x-no-redact') === 'true';
+  const useRace = Boolean(body.race) || String(body.model || '').startsWith('race/') || request.headers.get('x-gateway-race') === 'true';
+  const rfType = body.response_format?.type;
+  const wantsJsonEnforce = !body.stream && (rfType === 'json_object' || rfType === 'json_schema');
+
+  let result;
+  if (wantsJsonEnforce) {
+    const schema = body.response_format?.json_schema?.schema || body.response_format?.schema || null;
+    result = await executeStructuredJson({ env, ctx, payload: body, forcedGroup, sessionKey, schema });
+  } else if (useRace && !body.stream) {
+    result = await routeParallelRace({ env, ctx, payload: body, forcedGroup, sessionKey, noRedact });
+  } else {
+    result = await routeChatCompletion({ env, ctx, payload: body, forcedGroup, sessionKey, noRedact });
+  }
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: result.group, ok: false });
+    recordAuditLog({ group: result.group, provider: '-', model: body.model || '-', status: result.status || 503, ok: false });
+    return jsonResponse({
+      error: {
+        message: result.error,
+        type: 'gateway_upstream_unavailable',
+        group: result.group,
+        attempts: result.attempts
+      }
+    }, result.status || 503);
+  }
+
+  recordTelemetry(env, ctx, {
+    group: result.group,
+    ok: true,
+    cacheHit: false,
+    latencyMs: result.latencyMs,
+    usage: result.json?.usage
+  });
+  recordAuditLog({
+    group: result.group,
+    provider: result.provider,
+    model: result.model,
+    latencyMs: result.latencyMs,
+    sticky: result.stickyHit,
+    redacted: result.redactedCount || 0,
+    status: 200,
+    ok: true
+  });
+
+  const metaHeaders = {
+    'X-Gateway-Group': result.group,
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model,
+    'X-Gateway-Latency-Ms': String(result.latencyMs),
+    'X-Gateway-Auto-Mode': result.autoMode ? 'ON' : 'OFF',
+    ...(result.autoTask ? { 'X-Gateway-Auto-Task': result.autoTask, 'X-Gateway-Auto-Reason': result.autoReason || '' } : {}),
+    'X-Gateway-Sticky': result.stickyHit ? 'HIT' : 'MISS',
+    'X-Gateway-Cache': 'MISS',
+    'X-Gateway-Race': result.raceWinner ? 'WINNER' : 'OFF',
+    'X-Gateway-JSON-Enforced': result.jsonStatus || 'OFF',
+    'X-Gateway-Est-Tokens': String(result.intent?.estimatedTokens || 0),
+    'X-Gateway-Quota-Saved': String(result.quotaSavedTokens || 0),
+    'X-Gateway-Redacted': String(result.redactedCount || 0),
+    'X-Gateway-Loop-Guard': result.loopDetected ? 'TRIGGERED' : 'OK',
+    ...CORS_HEADERS
+  };
+
+  if (result.stream) {
+    return new Response(result.body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        ...metaHeaders
+      }
+    });
+  }
+
+  if (cacheKeyUrl) writeEdgeCache(ctx, cacheKeyUrl, result.json);
+  // PHASE 5 (Option B): Write semantic cache
+  if (semCacheKey && result.ok) writeSemanticCache(ctx, semCacheKey, result.json);
+  return jsonResponse(result.json, 200, metaHeaders);
+}
+
+async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding') {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON' } }, 400);
+  }
+
+  const requestedModel = body?.model || forcedGroup || 'coding';
+  const resolvedGroup = forcedGroup === 'auto'
+    ? 'auto'
+    : (forcedGroup || (GROUPS[requestedModel] ? requestedModel : MODEL_ALIASES[requestedModel] || 'coding'));
+  const rawOpenAI = anthropicToOpenAI(body, requestedModel);
+  const skilled = applySkillToPayload(request, rawOpenAI, resolvedGroup === 'auto' ? null : resolvedGroup);
+  const openaiPayload = skilled.body;
+  const finalGroup = skilled.forcedGroup || (resolvedGroup === 'auto' ? 'auto' : resolvedGroup);
+  const sessionKey = computeSessionKey(request, body, finalGroup);
+
+  const result = await routeChatCompletion({ env, ctx, payload: openaiPayload, forcedGroup: finalGroup, sessionKey });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: result.group, ok: false });
+    return jsonResponse({
+      type: 'error',
+      error: {
+        type: 'api_error',
+        message: result.error,
+        attempts: result.attempts
+      }
+    }, result.status || 503);
+  }
+
+  recordTelemetry(env, ctx, {
+    group: result.group,
+    ok: true,
+    cacheHit: false,
+    latencyMs: result.latencyMs,
+    usage: result.json?.usage
+  });
+
+  const metaHeaders = {
+    'X-Gateway-Group': result.group,
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model,
+    'X-Gateway-Latency-Ms': String(result.latencyMs),
+    'X-Gateway-Auto-Mode': result.autoMode ? 'ON' : 'OFF',
+    ...(result.autoTask ? { 'X-Gateway-Auto-Task': result.autoTask, 'X-Gateway-Auto-Reason': result.autoReason || '' } : {}),
+    'X-Gateway-Sticky': result.stickyHit ? 'HIT' : 'MISS',
+    'X-Gateway-Est-Tokens': String(result.intent?.estimatedTokens || 0),
+    ...CORS_HEADERS
+  };
+
+  if (result.stream) {
+    const anthropicStream = openAIStreamToAnthropicStream(result.body, requestedModel);
+    return new Response(anthropicStream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        ...metaHeaders
+      }
+    });
+  }
+
+  return jsonResponse(openAIToAnthropicResponse(result.json, requestedModel), 200, metaHeaders);
+}
+
+async function handleImages(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+  const prompt = body?.prompt;
+  if (!prompt) {
+    return jsonResponse({ error: { message: 'prompt is required' } }, 400);
+  }
+  const result = await routeImageGeneration({
+    env,
+    ctx,
+    prompt,
+    model: body.model || 'pics',
+    size: body.size || '1024x1024'
+  });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: 'pics', ok: false });
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: 'pics', ok: true, latencyMs: result.latencyMs });
+  return jsonResponse(result.json, 200, {
+    'X-Gateway-Group': 'pics',
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model
+  });
+}
+
+async function handleVideos(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+  const prompt = body?.prompt;
+  if (!prompt) {
+    return jsonResponse({ error: { message: 'prompt is required' } }, 400);
+  }
+  const result = await routeVideoGeneration({ env, prompt });
+  if (!result.ok) {
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  return jsonResponse(result.json, 200, {
+    'X-Gateway-Group': 'video',
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model
+  });
+}
+
+async function handleEmbeddings(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+  if (body?.input === undefined || body?.input === null) {
+    return jsonResponse({ error: { message: 'input is required' } }, 400);
+  }
+  const result = await routeEmbeddings({ env, input: body.input, model: body.model });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: 'embeddings', ok: false });
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: 'embeddings', ok: true, latencyMs: result.latencyMs });
+  recordAuditLog({ group: 'embeddings', provider: result.provider, model: result.model, latencyMs: result.latencyMs, status: 200, ok: true });
+  return jsonResponse(result.json, 200, {
+    'X-Gateway-Group': 'embeddings',
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model
+  });
+}
+
+async function handleAudioTranscriptions(request, env, ctx) {
+  let formData;
+  try {
+    formData = await request.formData();
+  } catch {
+    return jsonResponse({ error: { message: 'Expected multipart/form-data with file field' } }, 400);
+  }
+  const file = formData.get('file');
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    return jsonResponse({ error: { message: 'Audio file field is required' } }, 400);
+  }
+  const audioBytes = new Uint8Array(await file.arrayBuffer());
+  const result = await routeAudioTranscription({ env, formData, audioBytes });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: 'audio', ok: false });
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: 'audio', ok: true, latencyMs: result.latencyMs });
+  recordAuditLog({ group: 'audio', provider: result.provider, model: result.model, latencyMs: result.latencyMs, status: 200, ok: true });
+  return jsonResponse(result.json, 200, {
+    'X-Gateway-Group': 'audio',
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model
+  });
+}
+
+async function handleTTS(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+  if (!body?.input) {
+    return jsonResponse({ error: { message: 'input text is required' } }, 400);
+  }
+  const result = await routeTTS({ env, input: body.input, voice: body.voice || 'autumn' });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: 'tts', ok: false });
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: 'tts', ok: true, latencyMs: result.latencyMs });
+  recordAuditLog({ group: 'tts', provider: result.provider, model: result.model, latencyMs: result.latencyMs, status: 200, ok: true });
+  return new Response(result.body, {
+    status: 200,
+    headers: {
+      'Content-Type': result.contentType || 'audio/mpeg',
+      'X-Gateway-Group': 'tts',
+      'X-Gateway-Provider': result.provider,
+      'X-Gateway-Model': result.model,
+      ...CORS_HEADERS
+    }
+  });
+}
+
+async function handleStructured(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+  const messages = Array.isArray(body?.messages)
+    ? body.messages
+    : (body?.prompt ? [{ role: 'user', content: String(body.prompt) }] : null);
+  if (!messages?.length) {
+    return jsonResponse({ error: { message: 'messages or prompt is required' } }, 400);
+  }
+  const result = await executeStructuredJson({
+    env,
+    ctx,
+    payload: { model: body.model || 'agent', messages, temperature: body.temperature ?? 0, max_tokens: body.max_tokens || 2048 },
+    forcedGroup: body.group || null,
+    schema: body.schema || null
+  });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: 'structured', ok: false });
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: 'structured', ok: true, latencyMs: result.latencyMs, usage: result.json?.usage });
+  recordAuditLog({ group: 'structured', provider: result.provider, model: result.model, latencyMs: result.latencyMs, status: 200, ok: true });
+  return jsonResponse({
+    ok: true,
+    status: result.jsonStatus,
+    provider: result.provider,
+    model: result.model,
+    latencyMs: result.latencyMs,
+    data: result.parsed
+  }, 200, {
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model,
+    'X-Gateway-JSON-Enforced': result.jsonStatus
+  });
+}
+
+async function handleVisionOCR(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
+  }
+  const imgUrl = body?.image_url || (body?.image_base64 ? `data:${body.mime_type || 'image/png'};base64,${body.image_base64}` : null);
+  if (!imgUrl) {
+    return jsonResponse({ error: { message: 'image_url or image_base64 is required' } }, 400);
+  }
+  const mode = body.mode || 'ocr';
+  const defaultPrompts = {
+    ocr: 'Extract all visible text verbatim from this image. Preserve structure and formatting.',
+    ui_to_code: 'Convert this UI screenshot into clean, responsive HTML/CSS or React code matching the layout.',
+    explain: 'Analyze this screenshot/diagram in detail and describe any errors, UI elements, or code shown.'
+  };
+  const promptText = body.prompt || defaultPrompts[mode] || defaultPrompts.ocr;
+
+  const result = await routeChatCompletion({
+    env,
+    ctx,
+    payload: {
+      model: 'agent',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: promptText },
+          { type: 'image_url', image_url: { url: imgUrl } }
+        ]
+      }],
+      max_tokens: body.max_tokens || 2048
+    },
+    forcedGroup: 'agent'
+  });
+
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: 'vision_ocr', ok: false });
+    return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: 'vision_ocr', ok: true, latencyMs: result.latencyMs, usage: result.json?.usage });
+  recordAuditLog({ group: 'vision_ocr', provider: result.provider, model: result.model, latencyMs: result.latencyMs, status: 200, ok: true });
+  return jsonResponse({
+    ok: true,
+    mode,
+    provider: result.provider,
+    model: result.model,
+    latencyMs: result.latencyMs,
+    text: result.json?.choices?.[0]?.message?.content || ''
+  }, 200, {
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model
+  });
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    await hydrateCatalogFromCache();
+    await hydrateFromKV(env);
+    await hydrateAlertsFromKV(env);
+    await hydrateQuotaFromKV(env);
+    await hydrateSkillsAndMcpsFromKV(env);
+    if (shouldAutoSyncCatalog() && ctx?.waitUntil) {
+      ctx.waitUntil(syncDynamicCatalog(env, ctx));
+    }
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (request.method === 'GET' && path === '/dashboard') {
+      return new Response(renderDashboardHTML(), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      });
+    }
+
+    if (request.method === 'GET' && (path === '/' || path === '/health')) {
+      return jsonResponse({
+        ok: true,
+        service: 'unified-ai-gateway',
+        runtime: 'cloudflare-workers',
+        alwaysOn: true,
+        bindings: {
+          workersAI: Boolean(env?.AI),
+          kvState: Boolean(env?.GATEWAY_KV)
+        },
+        groups: Object.keys(GROUPS),
+        endpoints: {
+          dashboard: '/dashboard',
+          chat: '/v1/chat/completions',
+          groupedChat: '/v1/group/{assistant|agent|coding|text}/chat/completions',
+          anthropicMessages: '/v1/messages',
+          groupedAnthropic: '/v1/group/{assistant|agent|coding|text}/messages',
+          pics: ['/v1/images/generations', '/v1/pics'],
+          video: ['/v1/videos/generations', '/v1/videos'],
+          embeddings: '/v1/embeddings',
+          audioTranscription: '/v1/audio/transcriptions',
+          tts: '/v1/audio/speech',
+          structuredJson: '/v1/structured',
+          visionOcr: '/v1/vision/ocr',
+          mcp: '/mcp',
+          agentRun: '/v1/agent/run',
+          skills: '/v1/skills',
+          models: '/v1/models',
+          groups: '/v1/groups',
+          status: '/v1/status',
+          sync: '/v1/sync',
+          adminKeys: '/v1/admin/keys',
+          adminTokens: '/v1/admin/tokens',
+          adminAlerts: '/v1/admin/alerts',
+          adminQuota: '/v1/admin/quota',
+          adminMcps: '/v1/admin/mcps'
+        }
+      });
+    }
+
+    const clientIP = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
+    const authCtx = authenticateRequest(request, env);
+    if (!authCtx.ok) {
+      if (authCtx.rateLimited) {
+        recordSecurityAudit({ ip: clientIP, action: 'rate_limited', endpoint: path, severity: 'warning' });
+        return jsonResponse({
+          error: { message: `Virtual token RPM limit (${authCtx.rpm}/min) exceeded`, type: 'rate_limit_error' }
+        }, 429);
+      }
+      recordSecurityAudit({ ip: clientIP, action: 'auth_failed', endpoint: path, severity: 'warning' });
+      return jsonResponse({
+        error: {
+          message: 'Unauthorized. Supply Authorization: Bearer <GATEWAY_TOKEN> or x-api-key header.',
+          type: 'authentication_error'
+        }
+      }, 401);
+    }
+
+    // PHASE 6 (Option D): Track request for anomaly detection
+    const anomalies = trackRequestForAnomaly(clientIP, path, true);
+    if (anomalies.length > 0) {
+      for (const a of anomalies) {
+        recordSecurityAudit({ ip: clientIP, action: 'anomaly_detected', endpoint: path, details: a, severity: a.severity });
+      }
+    }
+
+    if (request.method === 'GET' && path === '/v1/groups') {
+      return jsonResponse({ groups: GROUPS, aliases: MODEL_ALIASES });
+    }
+
+    if (request.method === 'GET' && path === '/v1/models') {
+      return jsonResponse(buildModelsList());
+    }
+
+    if (request.method === 'GET' && path === '/v1/status') {
+      return jsonResponse(getStatusSnapshot(env));
+    }
+
+    if (request.method === 'POST' && path === '/v1/sync') {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      const synced = await syncDynamicCatalog(env);
+      return jsonResponse({ ok: true, synced });
+    }
+
+    if (path.startsWith('/v1/admin/')) {
+      if (!authCtx.isAdmin) {
+        return jsonResponse({ error: { message: 'Admin master token required for /v1/admin/* endpoints' } }, 403);
+      }
+      if (request.method === 'GET' && path === '/v1/admin/keys') {
+        return jsonResponse({ ok: true, kvKeys: getCustomKeysSnapshot(), kvBound: Boolean(env?.GATEWAY_KV) });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/keys') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        try {
+          const kvKeys = await setCustomProviderKeys(env, body?.provider, body?.keys);
+          return jsonResponse({ ok: true, kvKeys, kvBound: Boolean(env?.GATEWAY_KV) });
+        } catch (err) {
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      if (request.method === 'GET' && path === '/v1/admin/tokens') {
+        return jsonResponse({ ok: true, tokens: listVirtualTokens() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/tokens') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const created = await createVirtualToken(env, body || {});
+        return jsonResponse({ ok: true, created });
+      }
+      const delTok = path.match(/^\/v1\/admin\/tokens\/([a-zA-Z0-9_-]+)$/);
+      if (request.method === 'DELETE' && delTok) {
+        const deleted = await revokeVirtualToken(env, delTok[1]);
+        return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
+      }
+      if (request.method === 'GET' && path === '/v1/admin/alerts') {
+        return jsonResponse({ ok: true, alerts: getAlertsConfigSnapshot() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/alerts') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const alerts = await saveAlertsConfig(env, body || {});
+        return jsonResponse({ ok: true, alerts });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/alerts/test') {
+        const results = await sendAlertNow('Test alert from Unified AI Gateway', { ok: true, at: new Date().toISOString() });
+        return jsonResponse({ ok: true, results });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/quota') {
+        return jsonResponse({ ok: true, quota: getQuotaSnapshot() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/quota') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const config = await saveQuotaConfig(env, body || {});
+        return jsonResponse({ ok: true, config, quota: getQuotaSnapshot() });
+      }
+      // PHASE 2: Usage analytics endpoints
+      if (request.method === 'GET' && path === '/v1/admin/analytics') {
+        const provider = url.searchParams.get('provider');
+        return jsonResponse({ ok: true, analytics: getUsageAnalytics(provider) });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/analytics/health') {
+        return jsonResponse({ ok: true, health: getProviderHealthReport() });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/analytics/alerts') {
+        const limit = Number(url.searchParams.get('limit')) || 20;
+        return jsonResponse({ ok: true, alerts: getAlertHistory(limit) });
+      }
+      // PHASE 4: Analytics history
+      if (request.method === 'GET' && path === '/v1/admin/analytics/history') {
+        const days = Number(url.searchParams.get('days')) || 30;
+        return jsonResponse({ ok: true, history: getAnalyticsHistory(days) });
+      }
+      // PHASE 5 (Option B): Cache stats
+      if (request.method === 'GET' && path === '/v1/admin/cache') {
+        return jsonResponse({ ok: true, cache: {
+          edgeCacheEnabled: typeof caches !== 'undefined' && !!caches.default,
+          semanticCacheEnabled: true,
+          cacheTTL: 300,
+          note: 'Semantic cache stores responses for temperature <= 0.3 requests'
+        } });
+      }
+      // PHASE 5 (Option B): Cache warming - pre-generate common responses
+      if (request.method === 'POST' && path === '/v1/admin/cache/warm') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const prompts = Array.isArray(body?.prompts) ? body.prompts : [];
+        const group = body?.group || 'assistant';
+        const warmed = [];
+        for (const prompt of prompts.slice(0, 5)) {
+          try {
+            const result = await routeChatCompletion({
+              env, ctx,
+              payload: { model: group, messages: [{ role: 'user', content: prompt }], temperature: 0, max_tokens: 256 },
+              forcedGroup: group
+            });
+            if (result.ok) {
+              const semKey = computeSemanticCacheKey({ model: group, messages: [{ role: 'user', content: prompt }], temperature: 0 }, group);
+              if (semKey) writeSemanticCache(ctx, semKey, result.json);
+              warmed.push({ prompt: prompt.slice(0, 50), ok: true });
+            } else {
+              warmed.push({ prompt: prompt.slice(0, 50), ok: false, error: result.error });
+            }
+          } catch (e) {
+            warmed.push({ prompt: prompt.slice(0, 50), ok: false, error: e.message });
+          }
+        }
+        return jsonResponse({ ok: true, warmed, count: warmed.length });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/analytics/check-alerts') {
+        try {
+          const alerts = checkExhaustionAlerts();
+          return jsonResponse({ ok: true, alerts, count: alerts.length });
+        } catch (e) {
+          return jsonResponse({ ok: false, error: e.message, stack: String(e.stack || '').slice(0, 500) }, 500);
+        }
+      }
+      // PHASE 3: Budget management endpoints
+      if (request.method === 'GET' && path === '/v1/admin/budgets') {
+        const provider = url.searchParams.get('provider');
+        return jsonResponse({ ok: true, budgets: getBudgetStatus(provider) });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/budgets') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        if (body?.globalDailyLimit !== undefined) {
+          setGlobalDailyBudget(body.globalDailyLimit);
+        }
+        if (body?.providerBudgets) {
+          for (const [prov, b] of Object.entries(body.providerBudgets)) {
+            setProviderBudget(prov, b);
+          }
+        }
+        if (body?.autoDowngrade !== undefined) {
+          quotaState.budgets.autoDowngrade = Boolean(body.autoDowngrade);
+        }
+        if (body?.downgradeThreshold !== undefined) {
+          quotaState.budgets.downgradeThreshold = Number(body.downgradeThreshold);
+        }
+        return jsonResponse({ ok: true, budgets: getBudgetStatus() });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/budgets/alerts') {
+        return jsonResponse({ ok: true, alerts: getBudgetAlerts() });
+      }
+      // PHASE 6 (Option D): Security endpoints
+      if (request.method === 'GET' && path === '/v1/admin/security/audit') {
+        const limit = Number(url.searchParams.get('limit')) || 50;
+        return jsonResponse({ ok: true, audit: getSecurityAuditLog(limit) });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/security/anomalies') {
+        return jsonResponse({ ok: true, anomalies: getAnomalyReport() });
+      }
+      // PHASE 6 (Option E): A/B test endpoints
+      if (request.method === 'GET' && path === '/v1/admin/ab-tests') {
+        return jsonResponse({ ok: true, tests: listABTests() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/ab-tests') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        if (!body?.id || !body?.variants) {
+          return jsonResponse({ error: { message: 'id and variants required' } }, 400);
+        }
+        const test = createABTest(body.id, body);
+        return jsonResponse({ ok: true, test });
+      }
+      const abMatch = path.match(/^\/v1\/admin\/ab-tests\/([a-zA-Z0-9_-]+)$/);
+      if (abMatch) {
+        const testId = abMatch[1];
+        if (request.method === 'GET') {
+          const results = getABTestResults(testId);
+          if (!results) return jsonResponse({ error: { message: 'Test not found' } }, 404);
+          return jsonResponse({ ok: true, results });
+        }
+        if (request.method === 'POST') {
+          let body;
+          try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+          if (body?.action === 'stop') {
+            const test = stopABTest(testId);
+            return jsonResponse({ ok: true, test });
+          }
+          return jsonResponse({ error: { message: 'Unknown action' } }, 400);
+        }
+      }
+      // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
+      // credentials and provider vault straight from the gateway.
+      if (request.method === 'GET' && path === '/v1/admin/backup') {
+        const manifest = await env.GATEWAY_KV?.get('backup:manifest', 'json');
+        const files = {};
+        if (manifest?.files) {
+          for (const [k, v] of Object.entries(manifest.files)) files[k] = v;
+        }
+        return jsonResponse({
+          ok: true,
+          backup: {
+            backedUpAt: manifest?.backedUpAt || null,
+            totalFiles: manifest?.totalFiles || 0,
+            workerBundle: manifest?.worker || null,
+            hasCredentials: Boolean(manifest?.credentials),
+            hasProviderVault: Boolean(manifest?.providerVault),
+            files
+          },
+          download: {
+            manifest: 'GET /v1/admin/backup/manifest',
+            sourceFile: 'GET /v1/admin/backup/src/<path>',
+            scriptFile: 'GET /v1/admin/backup/scripts/<path>',
+            deployableWorker: 'GET /v1/admin/backup/worker',
+            credentials: 'GET /v1/admin/backup/credentials',
+            providerVault: 'GET /v1/admin/backup/providers',
+            restoreScript: 'GET /v1/admin/backup/restore-script'
+          }
+        });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/backup/manifest') {
+        const manifest = await env.GATEWAY_KV?.get('backup:manifest', 'json');
+        return jsonResponse(manifest || { ok: false, error: 'no backup found' }, manifest ? 200 : 404);
+      }
+      const backupFileMatch = path.match(/^\/v1\/admin\/backup\/(src|scripts)\/(.+)$/);
+      if (backupFileMatch && request.method === 'GET') {
+        const [, kind, file] = backupFileMatch;
+        const key = `backup:${kind}/${file}`;
+        const content = await env.GATEWAY_KV?.get(key, 'text');
+        if (content === null || content === undefined) {
+          return jsonResponse({ ok: false, error: `not found: ${key}` }, 404);
+        }
+        const manifest = await env.GATEWAY_KV?.get('backup:manifest', 'json');
+        const meta = manifest?.files?.[`${kind}/${file}`] || {};
+        return new Response(content, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Backup-Size': String(meta.size || content.length),
+            'X-Backup-BackedUpAt': String(manifest?.backedUpAt || ''),
+            ...CORS_HEADERS
+          }
+        });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/backup/worker') {
+        const content = await env.GATEWAY_KV?.get('backup:worker-bundle', 'text');
+        if (!content) return jsonResponse({ ok: false, error: 'no worker bundle in backup' }, 404);
+        return new Response(content, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'X-Backup-Note': 'Bundled deployable worker — PUT to /accounts/<id>/workers/scripts/ai-gateway as multipart form',
+            ...CORS_HEADERS
+          }
+        });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/backup/credentials') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin master token required' } }, 403);
+        const content = await env.GATEWAY_KV?.get('backup:credentials', 'json');
+        if (!content) return jsonResponse({ ok: false, error: 'no credentials in backup' }, 404);
+        return jsonResponse({ ok: true, credentials: content });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/backup/providers') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin master token required' } }, 403);
+        const content = await env.GATEWAY_KV?.get('backup:provider-vault', 'json');
+        if (!content) return jsonResponse({ ok: false, error: 'no provider vault in backup' }, 404);
+        return jsonResponse({ ok: true, providers: content });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/backup/restore-script') {
+        // A self-contained restorer: fetch it from the gateway, run it, and your whole
+        // local project + redeploy capability comes back on any machine.
+        const origin = new URL(request.url).origin;
+        const script = renderRestoreScript(origin, authCtx.isAdmin);
+        return new Response(script, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment; filename="restore-from-cloudflare.mjs"', ...CORS_HEADERS }
+        });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/mcps') {
+        return jsonResponse({ ok: true, mcps: listRemoteMcps() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/mcps') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        try {
+          const mcp = await saveRemoteMcp(env, body || {});
+          return jsonResponse({ ok: true, mcp });
+        } catch (err) {
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      const delMcp = path.match(/^\/v1\/admin\/mcps\/([a-zA-Z0-9_-]+)$/);
+      if (request.method === 'DELETE' && delMcp) {
+        const deleted = await deleteRemoteMcp(env, delMcp[1]);
+        return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
+      }
+    }
+
+    if (request.method === 'GET' && path === '/v1/skills') {
+      return jsonResponse({ ok: true, skills: listSkills() });
+    }
+    if (request.method === 'POST' && path === '/v1/skills') {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      try {
+        const skill = await saveSkill(env, body || {});
+        return jsonResponse({ ok: true, skill });
+      } catch (err) {
+        return jsonResponse({ error: { message: err.message } }, 400);
+      }
+    }
+    const delSk = path.match(/^\/v1\/skills\/([a-zA-Z0-9_-]+)$/);
+    if (request.method === 'DELETE' && delSk) {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      const deleted = await deleteSkill(env, delSk[1]);
+      return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
+    }
+
+    if (request.method === 'POST' && path === '/v1/agent/run') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      const messages = Array.isArray(body?.messages)
+        ? body.messages
+        : (body?.prompt ? [{ role: 'user', content: String(body.prompt) }] : null);
+      if (!messages?.length) {
+        return jsonResponse({ error: { message: 'messages or prompt is required' } }, 400);
+      }
+      const grp = body.group || 'agent';
+      if (authCtx.allowedGroups && !authCtx.allowedGroups.includes(grp)) {
+        return jsonResponse({ error: { message: `Token not allowed for group: ${grp}` } }, 403);
+      }
+      const res = await runGatewayAgentLoop({
+        env,
+        ctx,
+        messages,
+        group: grp,
+        skillId: body.skill || request.headers.get('x-gateway-skill') || null,
+        useMcps: body.use_mcps ?? body.useMcps ?? null,
+        maxSteps: body.max_steps ?? body.maxSteps ?? 5,
+        sessionKey: computeSessionKey(request, body, grp)
+      });
+      if (!res.ok) {
+        recordTelemetry(env, ctx, { group: 'agent_run', ok: false });
+        return jsonResponse({ error: { message: res.error, toolTrace: res.toolTrace, attempts: res.attempts } }, res.status || 503);
+      }
+      recordTelemetry(env, ctx, { group: 'agent_run', ok: true, latencyMs: res.json?.usage ? 1 : 0, usage: res.json?.usage });
+      recordAuditLog({ group: 'agent_run', provider: res.provider, model: res.model, status: 200, ok: true });
+      return jsonResponse({
+        ok: true,
+        group: res.group,
+        provider: res.provider,
+        model: res.model,
+        skill: res.skill,
+        steps: res.steps,
+        toolTrace: res.toolTrace,
+        reply: res.reply
+      }, 200, {
+        'X-Gateway-Provider': res.provider || '-',
+        'X-Gateway-Model': res.model || '-',
+        'X-Gateway-Agent-Steps': String(res.steps || 1)
+      });
+    }
+
+    // Group-specific routes: /v1/group/:group/chat/completions and /v1/group/:group/messages
+    const groupMatch = path.match(/^\/v1\/group\/([a-z]+)\/(chat\/completions|messages)$/);
+    if (request.method === 'POST' && groupMatch) {
+      const [, groupName, endpoint] = groupMatch;
+      if (!GROUPS[groupName] && groupName !== 'auto') {
+        return jsonResponse({ error: { message: `Unknown group: ${groupName}` } }, 404);
+      }
+      if (authCtx.allowedGroups && groupName !== 'auto' && !authCtx.allowedGroups.includes(groupName)) {
+        return jsonResponse({ error: { message: `Token not allowed for group: ${groupName}` } }, 403);
+      }
+      if (endpoint === 'chat/completions') return handleChat(request, env, ctx, groupName);
+      return handleAnthropicMessages(request, env, ctx, groupName);
+    }
+
+    if (request.method === 'POST' && (path === '/v1/chat/completions' || path === '/chat/completions')) {
+      return handleChat(request, env, ctx, null);
+    }
+
+    if (request.method === 'POST' && (path === '/v1/messages' || path === '/messages')) {
+      return handleAnthropicMessages(request, env, ctx, null);
+    }
+
+    if (request.method === 'POST' && (path === '/v1/images/generations' || path === '/v1/pics')) {
+      if (authCtx.allowedGroups && !authCtx.allowedGroups.includes('pics')) {
+        return jsonResponse({ error: { message: 'Token not allowed for pics' } }, 403);
+      }
+      return handleImages(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && (path === '/v1/videos/generations' || path === '/v1/videos')) {
+      if (authCtx.allowedGroups && !authCtx.allowedGroups.includes('video')) {
+        return jsonResponse({ error: { message: 'Token not allowed for video' } }, 403);
+      }
+      return handleVideos(request, env);
+    }
+
+    if (request.method === 'POST' && path === '/v1/embeddings') {
+      return handleEmbeddings(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && path === '/v1/audio/transcriptions') {
+      return handleAudioTranscriptions(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && path === '/v1/audio/speech') {
+      return handleTTS(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && path === '/v1/structured') {
+      return handleStructured(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && path === '/v1/vision/ocr') {
+      return handleVisionOCR(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && path === '/mcp') {
+      const mcpRoute = opts => (opts.payload?.race ? routeParallelRace(opts) : routeChatCompletion(opts));
+      const mcpOut = await handleMCPRequest(request, env, ctx, authCtx, mcpRoute);
+      if (mcpOut?.notification) {
+        return new Response(null, { status: 202, headers: CORS_HEADERS });
+      }
+      return jsonResponse(mcpOut, 200);
+    }
+
+    return jsonResponse({ error: { message: `Route not found: ${request.method} ${path}` } }, 404);
+  },
+
+  async scheduled(_event, env, ctx) {
+    await hydrateAlertsFromKV(env);
+    await hydrateQuotaFromKV(env);
+    ctx.waitUntil(syncDynamicCatalog(env, ctx));
+    // PHASE 2: Check exhaustion alerts and send Telegram notifications
+    const alerts = checkExhaustionAlerts();
+    if (alerts.length > 0) {
+      for (const alert of alerts) {
+        if (alert.type === 'quota_exhaustion' && alert.prediction) {
+          const p = sendQuotaExhaustionAlert(alert.provider, alert.slotIndex, alert.prediction).catch(() => {});
+          if (ctx?.waitUntil) ctx.waitUntil(p);
+        } else if (alert.type === 'provider_degradation' && alert.health) {
+          const p = sendProviderHealthAlert(alert.provider, alert.health).catch(() => {});
+          if (ctx?.waitUntil) ctx.waitUntil(p);
+        }
+      }
+    }
+  }
+};

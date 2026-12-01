@@ -1,0 +1,414 @@
+/**
+ * Grouped model & provider routing configuration.
+ * Secrets come from Cloudflare Worker env bindings and optional KV overrides.
+ */
+
+export const GROUPS = {
+  assistant: {
+    id: 'assistant',
+    title: 'Assistant',
+    description: 'General-purpose conversational assistant with balanced speed and quality.',
+    defaultMaxTokens: 4096,
+    candidates: [
+      { provider: 'groq', model: 'qwen/qwen3.8-27b' },
+      { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { provider: 'openrouter', model: 'openrouter/free' },
+      { provider: 'workers_ai', model: '@cf/qwen/qwen3.8-27b' },
+      { provider: 'gemini', model: 'gemini-3.8-flash' },
+      { provider: 'cohere', model: 'command-a-03-2025' },
+      { provider: 'freemodel', model: 'gpt-6-luna' },
+      { provider: 'github', model: 'openai/gpt-4o-mini' },
+      { provider: 'nvidia', model: 'z-ai/glm-5.3-flash' },
+      { provider: 'workers_ai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
+      { provider: 'pollinations_text', model: 'openai-fast' },
+      // PHASE 7: Puter.js frontier fallback
+      { provider: 'puter', model: 'gpt-6-luna' },
+      { provider: 'puter', model: 'claude-sonnet-5-5' },
+      { provider: 'puter', model: 'gemini-4-argon' }
+    ]
+  },
+
+  agent: {
+    id: 'agent',
+    title: 'Agent + Assistant',
+    description: 'Multi-step reasoning, tool calling, structured planning, and large-context agent workflows.',
+    defaultMaxTokens: 8192,
+    candidates: [
+      { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { provider: 'gemini', model: 'gemini-4-hydrogen' },
+      { provider: 'workers_ai', model: '@cf/openai/gpt-oss-120b' },
+      { provider: 'openrouter', model: 'nvidia/nemotron-3-ultra-550b-a55b:free' },
+      { provider: 'cohere', model: 'command-a-plus-05-2026' },
+      { provider: 'gemini', model: 'gemini-3.8-flash' },
+      { provider: 'nvidia', model: 'moonshotai/kimi-k3.1-pro' },
+      { provider: 'freemodel', model: 'gpt-6.2-astra' },
+      { provider: 'xkiro', model: 'qwen/qwen3.8-max:free' },
+      { provider: 'workers_ai', model: '@cf/zai-org/glm-5.3' },
+      { provider: 'openrouter', model: 'openrouter/free' },
+      // PHASE 7: Puter.js frontier fallback
+      { provider: 'puter', model: 'claude-opus-5-5' },
+      { provider: 'puter', model: 'gpt-6-sol' },
+      { provider: 'puter', model: 'grok-4.3' }
+    ]
+  },
+
+  coding: {
+    id: 'coding',
+    title: 'Coding Agents',
+    description: 'Code generation, refactoring, debugging, and agentic tool calling (OpenAI & Anthropic /v1/messages).',
+    defaultMaxTokens: 8192,
+    candidates: [
+      { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { provider: 'mistral', model: 'codestral-latest' },
+      { provider: 'workers_ai', model: '@cf/openai/gpt-oss-120b' },
+      { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free' },
+      { provider: 'gemini', model: 'gemini-3.8-flash' },
+      { provider: 'workers_ai', model: '@cf/deepseek-ai/deepseek-v4.1-flash-1017' },
+      { provider: 'groq', model: 'qwen/qwen3.8-27b' },
+      { provider: 'xkiro', model: 'qwen/qwen3-coder-plus:free' },
+      { provider: 'freemodel', model: 'deepseek-v4.1-flash-1017' },
+      { provider: 'nvidia', model: 'z-ai/glm-5.3-flash' },
+      { provider: 'workers_ai', model: '@cf/qwen/qwen2.5-coder-32b-instruct' },
+      { provider: 'openrouter', model: 'openrouter/free' },
+      // PHASE 7: Puter.js frontier fallback
+      { provider: 'puter', model: 'gpt-6-sol' },
+      { provider: 'puter', model: 'claude-opus-5' },
+      { provider: 'puter', model: 'qwen3-coder-flash' }
+    ]
+  },
+
+  text: {
+    id: 'text',
+    title: 'Fast Text',
+    description: 'Ultra-low-latency text generation, summarization, extraction, and classification.',
+    defaultMaxTokens: 2048,
+    candidates: [
+      { provider: 'groq', model: 'openai/gpt-oss-20b' },
+      { provider: 'groq', model: 'qwen/qwen3.8-27b' },
+      { provider: 'workers_ai', model: '@cf/zai-org/glm-4.7-flash' },
+      { provider: 'cohere', model: 'command-r7b-12-2024' },
+      { provider: 'groq', model: 'allam-2-7b' },
+      { provider: 'openrouter', model: 'nvidia/nemotron-3.5-lightning:free' },
+      { provider: 'nvidia', model: 'nvidia/nemotron-3.5-lightning-30b-a3b' },
+      { provider: 'freemodel', model: 'glm-5.3-flash' },
+      { provider: 'workers_ai', model: '@cf/google/gemma-4-26b-a4b-it' },
+      { provider: 'gemini', model: 'gemini-3.8-flash' },
+      { provider: 'pollinations_text', model: 'openai-fast' },
+      // PHASE 7: Puter.js frontier fallback
+      { provider: 'puter', model: 'qwen-flash' },
+      { provider: 'puter', model: 'deepseek-v4.1-flash' },
+      { provider: 'puter', model: 'gemini-4-neon' }
+    ]
+  },
+
+  pics: {
+    id: 'pics',
+    title: 'Image Generation (Pics)',
+    description: 'Text-to-image generation routed across Cloudflare Workers AI FLUX, Gemini Image, and Pollinations.',
+    candidates: [
+      { provider: 'workers_ai_image', model: '@cf/black-forest-labs/flux-1-schnell' },
+      { provider: 'workers_ai_image', model: '@cf/black-forest-labs/flux-2-klein-9b' },
+      { provider: 'gemini_image', model: 'gemini-3.1-flash-image' },
+      { provider: 'gemini_image', model: 'gemini-2.5-flash-image' },
+      { provider: 'pollinations_image', model: 'sana' }
+    ]
+  },
+
+  video: {
+    id: 'video',
+    title: 'Video Generation',
+    description: 'Video/omni media generation endpoint (requires active upstream video quota; falls back cleanly with status).',
+    candidates: [
+      { provider: 'gemini_video', model: 'gemini-omni-1.2-flash' },
+      { provider: 'gemini_video', model: 'gemini-omni-1.1-flash' }
+    ]
+  }
+};
+
+export const MODEL_ALIASES = {
+  'auto': 'auto',
+  'default': 'auto',
+  'auto/smart': 'auto',
+  'group:auto': 'auto',
+  'race/auto': 'auto',
+  'assistant/auto': 'assistant',
+  'agent/auto': 'agent',
+  'coding/auto': 'coding',
+  'text/auto': 'text',
+  'pics/auto': 'pics',
+  'video/auto': 'video',
+  'group:assistant': 'assistant',
+  'group:agent': 'agent',
+  'group:coding': 'coding',
+  'group:text': 'text',
+  'group:pics': 'pics',
+  'group:video': 'video',
+
+  'claude-sonnet-4-5': 'coding',
+  'claude-sonnet-4-5-20250929': 'coding',
+  'claude-3-5-sonnet-20241022': 'coding',
+  'claude-3-5-sonnet-latest': 'coding',
+  'claude-3-7-sonnet-latest': 'coding',
+  'claude-opus-4-1': 'agent',
+  'claude-opus-4-5': 'agent',
+  'claude-haiku-4-5': 'text',
+  'claude-3-5-haiku-latest': 'text',
+
+  'gpt-4o': 'agent',
+  'gpt-4o-mini': 'assistant',
+  'gpt-4.1': 'coding',
+  'o3-mini': 'agent',
+
+  'dall-e-3': 'pics',
+  'gpt-image-1': 'pics',
+  'flux': 'pics',
+  'sana': 'pics',
+  'sora': 'video',
+  'veo': 'video',
+  'race/coding': 'coding',
+  'race/agent': 'agent',
+  'race/assistant': 'assistant',
+  'race/text': 'text',
+  'plan': 'agent',
+  'build': 'coding',
+  'explore': 'assistant',
+  'general': 'assistant'
+};
+
+export const VISION_CANDIDATES = [
+  { provider: 'gemini', model: 'gemini-3.8-flash' },
+  { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free' },
+  { provider: 'nvidia', model: 'nvidia/nemotron-3.5-super-vl-120b-a12b' },
+  { provider: 'workers_ai', model: '@cf/meta/llama-3.2-11b-vision-instruct' },
+  { provider: 'github', model: 'openai/gpt-4o-mini' },
+  { provider: 'cohere', model: 'command-a-vision-07-2025' }
+];
+
+export const EMBEDDING_CANDIDATES = [
+  { provider: 'workers_ai_embed', model: '@cf/baai/bge-m3' },
+  { provider: 'workers_ai_embed', model: '@cf/qwen/qwen3-embedding-0.6b' },
+  { provider: 'gemini_embed', model: 'gemini-embedding-001' }
+];
+
+export const AUDIO_CANDIDATES = [
+  { provider: 'groq_audio', model: 'whisper-large-v3-turbo' },
+  { provider: 'workers_ai_audio', model: '@cf/openai/whisper' }
+];
+
+export const TTS_CANDIDATES = [
+  { provider: 'workers_ai_tts', model: '@cf/deepgram/aura-2-es' },
+  { provider: 'groq_tts', model: 'canopylabs/orpheus-v1-english' }
+];
+
+export const WEAK_TOOL_MODELS = new Set([
+  'allam-2-7b',
+  'liquid/lfm-3-1.7b:free',
+  '@cf/mistral/mistral-7b-instruct-v0.2-lora',
+  '@cf/ibm-granite/granite-4.0-h-micro'
+]);
+
+export function getModelMaxContext(provider, model = '') {
+  const m = String(model).toLowerCase();
+  if (provider === 'gemini') return 1_000_000;
+  if (m.includes('codestral') || m.includes('mistral')) return 256_000;
+  if (m.includes('allam-2-7b') || m.includes('command-r7b')) return 8_192;
+  if (provider === 'workers_ai') {
+    if (m.includes('qwen2.5-coder') || m.includes('llama-4')) return 128_000;
+    return 32_768;
+  }
+  if (provider === 'groq' || provider === 'openrouter' || provider === 'xkiro' || provider === 'nvidia' || provider === 'cohere' || provider === 'freemodel' || provider === 'puter') {
+    return 128_000;
+  }
+  if (provider === 'github') return 128_000;
+  return 32_768;
+}
+
+export function getModelMaxInputTokens(provider, model = '') {
+  const m = String(model).toLowerCase();
+  if (provider === 'groq' && m.includes('qwen3.8')) return 5_500;
+  if (provider === 'pollinations_text') return 3_500;
+  if (provider === 'github') return 7_500;
+  if (m.includes('allam-2-7b')) return 7_500;
+  return getModelMaxContext(provider, model);
+}
+
+export function isVisionModel(provider, model = '') {
+  const m = String(model).toLowerCase();
+  if (provider === 'gemini') return true;
+  if (m.includes('vision') || m.includes('-vl') || m.includes('gpt-4o') || m.includes('omni')) return true;
+  return false;
+}
+
+
+export const PROVIDER_META = {
+  workers_ai: {
+    label: 'Cloudflare Workers AI (Built-in)',
+    protocol: 'workers-ai',
+    envKey: null,
+    bindingKey: 'AI',
+    supportsTools: true,
+    timeoutMs: 12000
+  },
+  workers_ai_image: {
+    label: 'Cloudflare Workers AI Image (FLUX)',
+    protocol: 'workers-ai-image',
+    envKey: null,
+    bindingKey: 'AI'
+  },
+  groq: {
+    label: 'Groq',
+    protocol: 'openai',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    envKey: 'GROQ_KEYS',
+    supportsTools: true,
+    timeoutMs: 10000
+  },
+  gemini: {
+    label: 'Google Gemini',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    envKey: 'GEMINI_KEYS',
+    supportsTools: true,
+    timeoutMs: 12000
+  },
+  gemini_image: {
+    label: 'Google Gemini Image',
+    protocol: 'gemini-image',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    envKey: 'GEMINI_KEYS'
+  },
+  gemini_video: {
+    label: 'Google Gemini Omni/Video',
+    protocol: 'gemini-video',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    envKey: 'GEMINI_KEYS'
+  },
+  openrouter: {
+    label: 'OpenRouter (:free pool)',
+    protocol: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    envKey: 'OPENROUTER_KEYS',
+    supportsTools: true,
+    timeoutMs: 14000,
+    extraHeaders: {
+      'HTTP-Referer': 'https://ai-gateway.workers.dev',
+      'X-Title': 'Unified AI Gateway'
+    }
+  },
+  nvidia: {
+    label: 'NVIDIA NIM',
+    protocol: 'openai',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    envKey: 'NVIDIA_KEYS',
+    supportsTools: true,
+    timeoutMs: 8000
+  },
+  mistral: {
+    label: 'Mistral / Codestral',
+    protocol: 'openai',
+    baseUrl: 'https://api.mistral.ai/v1',
+    envKey: 'MISTRAL_KEYS',
+    supportsTools: true,
+    timeoutMs: 12000
+  },
+  github: {
+    label: 'GitHub Models',
+    protocol: 'openai',
+    baseUrl: 'https://models.github.ai/inference',
+    envKey: 'GITHUB_KEYS',
+    supportsTools: true,
+    timeoutMs: 7000
+  },
+  cohere: {
+    label: 'Cohere (OpenAI compat)',
+    protocol: 'openai',
+    baseUrl: 'https://api.cohere.com/compatibility/v1',
+    envKey: 'COHERE_KEYS',
+    supportsTools: true,
+    timeoutMs: 12000
+  },
+  xkiro: {
+    label: 'Xkiro (:free pool)',
+    protocol: 'openai',
+    baseUrl: 'https://api.xkiro.com/v1',
+    envKey: 'XKIRO_KEYS',
+    supportsTools: true,
+    timeoutMs: 12000
+  },
+  freemodel: {
+    label: 'Freemodel.in',
+    protocol: 'openai',
+    baseUrl: 'https://freemodel.in/v1',
+    envKey: 'FREEMODEL_KEYS',
+    supportsTools: true,
+    timeoutMs: 12000
+  },
+  anyapi: {
+    label: 'Anyapi.ai',
+    protocol: 'openai',
+    baseUrl: 'https://api.anyapi.ai/v1',
+    envKey: 'ANYAPI_KEYS',
+    supportsTools: false,
+    timeoutMs: 7000
+  },
+  puter: {
+    label: 'Puter.js (User-Pays AI)',
+    protocol: 'puter',
+    baseUrl: 'https://api.puter.com',
+    envKey: 'PUTER_TOKENS',
+    supportsTools: true,
+    timeoutMs: 60000
+  },
+  pollinations_text: {
+    label: 'Pollinations Text (Keyless)',
+    protocol: 'openai',
+    baseUrl: 'https://text.pollinations.ai/openai',
+    envKey: null,
+    keyless: true,
+    supportsTools: true,
+    timeoutMs: 7000
+  },
+  pollinations_image: {
+    label: 'Pollinations Image (Keyless)',
+    protocol: 'pollinations-image',
+    baseUrl: 'https://image.pollinations.ai',
+    envKey: null,
+    keyless: true
+  },
+  workers_ai_embed: {
+    label: 'Cloudflare Workers AI Embeddings',
+    protocol: 'workers-ai-embed',
+    envKey: null,
+    bindingKey: 'AI'
+  },
+  gemini_embed: {
+    label: 'Google Gemini Embeddings',
+    protocol: 'gemini-embed',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    envKey: 'GEMINI_KEYS'
+  },
+  groq_audio: {
+    label: 'Groq Whisper Audio',
+    protocol: 'groq-audio',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    envKey: 'GROQ_KEYS'
+  },
+  workers_ai_audio: {
+    label: 'Cloudflare Workers AI Whisper',
+    protocol: 'workers-ai-audio',
+    envKey: null,
+    bindingKey: 'AI'
+  },
+  workers_ai_tts: {
+    label: 'Cloudflare Workers AI TTS (Aura)',
+    protocol: 'workers-ai-tts',
+    envKey: null,
+    bindingKey: 'AI'
+  },
+  groq_tts: {
+    label: 'Groq TTS (Orpheus)',
+    protocol: 'groq-tts',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    envKey: 'GROQ_KEYS'
+  }
+};

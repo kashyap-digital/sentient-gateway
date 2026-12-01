@@ -1,0 +1,750 @@
+import { PROVIDER_META } from './config.js';
+import { isSlotResting, getSlotReqToday, getQuotaSnapshot, getKeyRpmLimit, setKeyRpmLimit, predictKeyExhaustion, getPredictedExhaustions, getUsageAnalytics, getProviderHealthReport, checkExhaustionAlerts, getAlertHistory, recordAnalytics, getAnalyticsHistory, setProviderBudget, recordBudgetUsage, getBudgetStatus, shouldDowngradeModel, setGlobalDailyBudget, getBudgetAlerts } from './quota.js';
+
+const cooldowns = new Map();
+const rrCursor = new Map();
+const stats = new Map();
+const deadModels = new Map(); // "provider::model" -> { until, status, reason }
+const sessionPins = new Map(); // sessionKey -> { provider, model, slotIndex, expiresAt }
+const modelPerf = new Map(); // "provider::model" -> { samples, ewmaLatencyMs, ewmaSuccess }
+
+let telemetry = {
+  totalRequests: 0,
+  ok: 0,
+  fail: 0,
+  cacheHits: 0,
+  promptTokens: 0,
+  completionTokens: 0,
+  byGroup: {}
+};
+let lastTelemetryFlushAt = 0;
+
+let dynamicCatalog = {
+  syncedAt: null,
+  sources: [],
+  liveProviderModels: {}, // provider -> string[]
+  discoveredByGroup: {
+    assistant: [],
+    agent: [],
+    coding: [],
+    text: [],
+    pics: []
+  },
+  discoveredFreeModels: {
+    openrouter: [],
+    xkiro: [],
+    github: []
+  },
+  puterModels: [],
+  changes: {
+    added: [],
+    pruned: []
+  }
+};
+
+let customKeysCache = {}; // provider -> string[]
+let virtualTokens = {};   // tokenString -> { id, label, allowedGroups, rpmLimit, createdAt, revoked }
+const tokenRateBuckets = new Map(); // tokenId -> { windowStart, count }
+const recentLogs = []; // ring buffer (max 25 entries)
+// PHASE 6 (Option D): Security audit log
+const securityAuditLog = []; // ring buffer (max 100 entries)
+// PHASE 6 (Option D): Anomaly tracking
+const anomalyState = {
+  requestCounts: {}, // "minute" -> count
+  errorCounts: {},   // "minute" -> count
+  ipTracking: {},    // "ip" -> { requests: [], lastSeen }
+  anomalies: []      // detected anomalies
+};
+// PHASE 6 (Option E): A/B test configuration
+let abTestConfig = {
+  enabled: false,
+  tests: {} // "testId" -> { group, variants: [{ model, weight }], startedAt, metrics: {} }
+};
+let kvLoadedAt = 0;
+const KV_REFRESH_MS = 60_000;
+
+export async function hydrateFromKV(env) {
+  if (!env?.GATEWAY_KV) return;
+  if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
+  try {
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw] = await Promise.all([
+      env.GATEWAY_KV.get('catalog:v1', 'json'),
+      env.GATEWAY_KV.get('keys:custom:v1', 'json'),
+      env.GATEWAY_KV.get('deadmodels:v1', 'json'),
+      env.GATEWAY_KV.get('telemetry:v1', 'json'),
+      env.GATEWAY_KV.get('tokens:v1', 'json')
+    ]);
+    if (catRaw?.discoveredFreeModels) {
+      dynamicCatalog = {
+        ...dynamicCatalog,
+        ...catRaw,
+        liveProviderModels: catRaw.liveProviderModels || {},
+        discoveredByGroup: catRaw.discoveredByGroup || dynamicCatalog.discoveredByGroup,
+        puterModels: catRaw.puterModels || [],
+        changes: catRaw.changes || { added: [], pruned: [] }
+      };
+    }
+    if (keysRaw && typeof keysRaw === 'object') customKeysCache = keysRaw;
+    if (deadRaw && typeof deadRaw === 'object') {
+      const now = Date.now();
+      for (const [k, v] of Object.entries(deadRaw)) {
+        if (v && v.until > now) deadModels.set(k, v);
+      }
+    }
+    if (telRaw && typeof telRaw === 'object' && telRaw.totalRequests >= telemetry.totalRequests) {
+      telemetry = { ...telemetry, ...telRaw };
+    }
+    if (tokRaw && typeof tokRaw === 'object') {
+      virtualTokens = tokRaw;
+    }
+    kvLoadedAt = Date.now();
+  } catch {}
+}
+
+export function isModelDead(provider, model) {
+  const k = `${provider}::${model}`;
+  const entry = deadModels.get(k);
+  if (entry) {
+    if (Date.now() < entry.until) return true;
+    deadModels.delete(k);
+  }
+  const liveList = dynamicCatalog.liveProviderModels?.[provider];
+  if (Array.isArray(liveList) && liveList.length > 0) {
+    // Only prune if provider explicitly returned a model catalog and this model is absent
+    return !liveList.includes(model);
+  }
+  return false;
+}
+
+export async function markModelDead(env, provider, model, status, reason) {
+  const k = `${provider}::${model}`;
+  deadModels.set(k, {
+    until: Date.now() + 12 * 60 * 60 * 1000,
+    status,
+    reason: String(reason || '').slice(0, 120)
+  });
+  if (env?.GATEWAY_KV) {
+    try {
+      const obj = {};
+      const now = Date.now();
+      for (const [dk, dv] of deadModels.entries()) {
+        if (dv.until > now) obj[dk] = dv;
+      }
+      await env.GATEWAY_KV.put('deadmodels:v1', JSON.stringify(obj));
+    } catch {}
+  }
+}
+
+export function clearExpiredDeadModelsForProvider(provider, liveIds) {
+  if (!Array.isArray(liveIds) || !liveIds.length) return;
+  const liveSet = new Set(liveIds);
+  for (const k of [...deadModels.keys()]) {
+    if (k.startsWith(`${provider}::`)) {
+      const model = k.slice(provider.length + 2);
+      if (liveSet.has(model)) deadModels.delete(k);
+    }
+  }
+}
+
+export function getCustomKeysSnapshot() {
+  const out = {};
+  for (const [prov, arr] of Object.entries(customKeysCache)) {
+    out[prov] = (arr || []).map(k => (k.length > 10 ? `${k.slice(0, 6)}...${k.slice(-4)}` : '***'));
+  }
+  return out;
+}
+
+export async function setCustomProviderKeys(env, provider, keysArray) {
+  if (!PROVIDER_META[provider] || !PROVIDER_META[provider].envKey) {
+    throw new Error(`Provider ${provider} does not accept API keys`);
+  }
+  const cleaned = (Array.isArray(keysArray) ? keysArray : [])
+    .map(k => String(k).trim())
+    .filter(Boolean);
+
+  if (cleaned.length) customKeysCache[provider] = cleaned;
+  else delete customKeysCache[provider];
+
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('keys:custom:v1', JSON.stringify(customKeysCache));
+    kvLoadedAt = Date.now();
+  }
+  return getCustomKeysSnapshot();
+}
+
+export function parseKeysForProvider(env, provider) {
+  const meta = PROVIDER_META[provider];
+  if (!meta) return [];
+  if (meta.bindingKey) return env?.[meta.bindingKey] ? ['binding'] : [];
+  if (meta.keyless) return ['keyless'];
+
+  const envKeys = (() => {
+    const raw = env?.[meta.envKey];
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw.filter(Boolean);
+    const trimmed = String(raw).trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const arr = JSON.parse(trimmed);
+        return Array.isArray(arr) ? arr.filter(Boolean) : [];
+      } catch {
+        return [];
+      }
+    }
+    return trimmed.split(',').map(s => s.trim()).filter(Boolean);
+  })();
+
+  const kvKeys = Array.isArray(customKeysCache[provider]) ? customKeysCache[provider] : [];
+  return [...new Set([...kvKeys, ...envKeys])];
+}
+
+export function keySlotId(provider, index) {
+  return `${provider}#${index}`;
+}
+
+export function isKeyOnCooldown(provider, index) {
+  const id = keySlotId(provider, index);
+  const entry = cooldowns.get(id);
+  if (!entry) return false;
+  if (Date.now() >= entry.until) {
+    cooldowns.delete(id);
+    return false;
+  }
+  return true;
+}
+
+export function markKeyResult(provider, index, { ok, status, error, latencyMs, retryAfterSec }) {
+  const s = stats.get(provider) || { ok: 0, fail: 0, lastStatus: null, lastError: null, lastLatencyMs: null };
+  if (ok) {
+    s.ok += 1;
+    s.lastStatus = status || 200;
+    s.lastError = null;
+    s.lastLatencyMs = latencyMs ?? s.lastLatencyMs;
+    stats.set(provider, s);
+    cooldowns.delete(keySlotId(provider, index));
+    return;
+  }
+
+  s.fail += 1;
+  s.lastStatus = status || 0;
+  s.lastError = error ? String(error).slice(0, 200) : `HTTP ${status}`;
+  s.lastLatencyMs = latencyMs ?? s.lastLatencyMs;
+  stats.set(provider, s);
+
+  if (PROVIDER_META[provider]?.bindingKey && status !== 429) {
+    return;
+  }
+  // 400/413/404/410 are payload/model-level errors, not key-wide outages
+  if (status === 400 || status === 413 || status === 404 || status === 410) {
+    return;
+  }
+
+  const id = keySlotId(provider, index);
+  let cooldownMs = 30_000;
+  let reason = s.lastError;
+
+  if (status === 402) {
+    cooldownMs = 24 * 60 * 60 * 1000;
+    reason = '402 Payment/Credits required (demoted)';
+  } else if (status === 401 || status === 403) {
+    cooldownMs = 60 * 60 * 1000;
+    reason = `${status} Unauthorized/Forbidden`;
+  } else if (status === 429) {
+    cooldownMs = retryAfterSec ? Math.min(retryAfterSec * 1000, 10 * 60 * 1000) : 90_000;
+    reason = '429 Rate limited';
+  } else if (status >= 500 || status === 0) {
+    cooldownMs = status === 503 ? 10_000 : 30_000;
+  }
+
+  cooldowns.set(id, { until: Date.now() + cooldownMs, reason, status });
+}
+
+export function pickAvailableKeys(env, provider) {
+  const keys = parseKeysForProvider(env, provider);
+  if (!keys.length) return [];
+
+  const start = rrCursor.get(provider) || 0;
+  rrCursor.set(provider, (start + 1) % keys.length);
+
+  const ordered = [];
+  for (let offset = 0; offset < keys.length; offset++) {
+    const idx = (start + offset) % keys.length;
+    if (!isKeyOnCooldown(provider, idx) && !isSlotResting(provider, idx)) {
+      ordered.push({ index: idx, key: keys[idx], reqToday: getSlotReqToday(provider, idx) });
+    }
+  }
+  // Spread load evenly by preferring least-used keys today
+  ordered.sort((a, b) => a.reqToday - b.reqToday);
+  return ordered;
+}
+
+export function getDynamicCatalog() {
+  return dynamicCatalog;
+}
+
+export function setDynamicCatalog(next) {
+  dynamicCatalog = next;
+}
+
+export function getSessionPin(sessionKey) {
+  if (!sessionKey) return null;
+  const entry = sessionPins.get(sessionKey);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    sessionPins.delete(sessionKey);
+    return null;
+  }
+  return entry;
+}
+
+export function setSessionPin(sessionKey, provider, model, slotIndex) {
+  if (!sessionKey) return;
+  if (sessionPins.size > 500) {
+    const firstKey = sessionPins.keys().next().value;
+    if (firstKey) sessionPins.delete(firstKey);
+  }
+  sessionPins.set(sessionKey, {
+    provider,
+    model,
+    slotIndex,
+    expiresAt: Date.now() + 20 * 60 * 1000
+  });
+}
+
+export function clearSessionPin(sessionKey) {
+  if (sessionKey) sessionPins.delete(sessionKey);
+}
+
+export function recordModelPerf(provider, model, { ok, latencyMs }) {
+  const k = `${provider}::${model}`;
+  const prev = modelPerf.get(k) || { samples: 0, ewmaLatencyMs: 600, ewmaSuccess: 1 };
+  const alpha = 0.35;
+  const nextSamples = prev.samples + 1;
+  const nextSuccess = (1 - alpha) * prev.ewmaSuccess + alpha * (ok ? 1 : 0);
+  const nextLat = ok && latencyMs > 0
+    ? (prev.samples === 0 ? latencyMs : (1 - alpha) * prev.ewmaLatencyMs + alpha * latencyMs)
+    : prev.ewmaLatencyMs;
+  modelPerf.set(k, {
+    samples: nextSamples,
+    ewmaLatencyMs: Math.round(nextLat),
+    ewmaSuccess: Number(nextSuccess.toFixed(3))
+  });
+}
+
+export function getModelPerfScore(provider, model) {
+  const p = modelPerf.get(`${provider}::${model}`);
+  if (!p || p.samples === 0) return null;
+  // Higher is better: heavily rewards success rate, gently prefers faster models
+  return p.ewmaSuccess * 1000 - Math.min(p.ewmaLatencyMs, 15000) / 20;
+}
+
+export function recordTelemetry(env, ctx, { group = 'unknown', ok, cacheHit = false, latencyMs = 0, usage = null }) {
+  telemetry.totalRequests += 1;
+  if (ok) telemetry.ok += 1;
+  else telemetry.fail += 1;
+  if (cacheHit) telemetry.cacheHits += 1;
+  const pt = usage?.prompt_tokens || usage?.input_tokens || 0;
+  const ct = usage?.completion_tokens || usage?.output_tokens || 0;
+  telemetry.promptTokens += pt;
+  telemetry.completionTokens += ct;
+
+  const g = telemetry.byGroup[group] || { requests: 0, ok: 0, fail: 0, cacheHits: 0, avgLatencyMs: 0 };
+  g.requests += 1;
+  if (ok) g.ok += 1;
+  else g.fail += 1;
+  if (cacheHit) g.cacheHits += 1;
+  if (latencyMs > 0) {
+    g.avgLatencyMs = g.avgLatencyMs === 0 ? latencyMs : Math.round(g.avgLatencyMs * 0.7 + latencyMs * 0.3);
+  }
+  telemetry.byGroup[group] = g;
+
+  if (env?.GATEWAY_KV && Date.now() - lastTelemetryFlushAt > 30_000) {
+    lastTelemetryFlushAt = Date.now();
+    const p = env.GATEWAY_KV.put('telemetry:v1', JSON.stringify(telemetry)).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(p);
+  }
+}
+
+export function recordAuditLog(entry) {
+  recentLogs.unshift({ ts: new Date().toISOString(), ...entry });
+  if (recentLogs.length > 25) recentLogs.length = 25;
+}
+
+// PHASE 6 (Option D): Security audit logging
+export function recordSecurityAudit(entry) {
+  securityAuditLog.unshift({
+    ts: new Date().toISOString(),
+    ip: entry.ip || 'unknown',
+    action: entry.action || 'unknown',
+    endpoint: entry.endpoint || '',
+    token: entry.token ? entry.token.slice(0, 8) + '...' : 'none',
+    details: entry.details || {},
+    severity: entry.severity || 'info'
+  });
+  if (securityAuditLog.length > 100) securityAuditLog.length = 100;
+}
+
+export function getSecurityAuditLog(limit = 50) {
+  return securityAuditLog.slice(0, limit);
+}
+
+// PHASE 6 (Option D): Anomaly detection
+export function trackRequestForAnomaly(ip, endpoint, ok) {
+  const minute = Math.floor(Date.now() / 60_000);
+  const minuteKey = String(minute);
+
+  // Track request counts per minute
+  if (!anomalyState.requestCounts[minuteKey]) anomalyState.requestCounts[minuteKey] = 0;
+  anomalyState.requestCounts[minuteKey]++;
+
+  // Track error counts per minute
+  if (!ok) {
+    if (!anomalyState.errorCounts[minuteKey]) anomalyState.errorCounts[minuteKey] = 0;
+    anomalyState.errorCounts[minuteKey]++;
+  }
+
+  // Track per-IP
+  if (!anomalyState.ipTracking[ip]) {
+    anomalyState.ipTracking[ip] = { requests: [], lastSeen: Date.now() };
+  }
+  const ipData = anomalyState.ipTracking[ip];
+  ipData.requests.push(minute);
+  ipData.lastSeen = Date.now();
+  // Keep last 60 minutes of requests per IP
+  ipData.requests = ipData.requests.filter(m => m > minute - 60);
+
+  // Clean up old minute data (keep last 120 minutes)
+  const cutoff = minute - 120;
+  for (const key of Object.keys(anomalyState.requestCounts)) {
+    if (Number(key) < cutoff) {
+      delete anomalyState.requestCounts[key];
+      delete anomalyState.errorCounts[key];
+    }
+  }
+
+  // Clean up stale IP tracking (older than 1 hour)
+  for (const [ipKey, data] of Object.entries(anomalyState.ipTracking)) {
+    if (Date.now() - data.lastSeen > 3600_000) {
+      delete anomalyState.ipTracking[ipKey];
+    }
+  }
+
+  // Detect anomalies
+  const anomalies = [];
+
+  // 1. Request spike: > 100 requests in a minute
+  if (anomalyState.requestCounts[minuteKey] > 100) {
+    anomalies.push({
+      type: 'request_spike',
+      severity: 'warning',
+      message: `Request spike detected: ${anomalyState.requestCounts[minuteKey]} requests in minute ${minuteKey}`,
+      minute: minuteKey,
+      count: anomalyState.requestCounts[minuteKey]
+    });
+  }
+
+  // 2. Error rate spike: > 50% errors in a minute with > 10 requests
+  const reqCount = anomalyState.requestCounts[minuteKey] || 0;
+  const errCount = anomalyState.errorCounts[minuteKey] || 0;
+  if (reqCount > 10 && errCount / reqCount > 0.5) {
+    anomalies.push({
+      type: 'error_rate_spike',
+      severity: 'critical',
+      message: `High error rate: ${errCount}/${reqCount} requests failed (${Math.round(errCount/reqCount*100)}%)`,
+      minute: minuteKey,
+      errorRate: Math.round(errCount / reqCount * 100)
+    });
+  }
+
+  // 3. IP flood: > 60 requests from same IP in a minute
+  if (ipData.requests.filter(m => m === minute).length > 60) {
+    anomalies.push({
+      type: 'ip_flood',
+      severity: 'warning',
+      message: `IP flood detected: ${ip} made ${ipData.requests.filter(m => m === minute).length} requests this minute`,
+      ip,
+      count: ipData.requests.filter(m => m === minute).length
+    });
+  }
+
+  // Store anomalies
+  for (const a of anomalies) {
+    anomalyState.anomalies.unshift({ ts: new Date().toISOString(), ...a });
+  }
+  if (anomalyState.anomalies.length > 50) anomalyState.anomalies.length = 50;
+
+  return anomalies;
+}
+
+export function getAnomalyReport() {
+  const minute = Math.floor(Date.now() / 60_000);
+  const minuteKey = String(minute);
+  return {
+    currentMinute: minuteKey,
+    requestsThisMinute: anomalyState.requestCounts[minuteKey] || 0,
+    errorsThisMinute: anomalyState.errorCounts[minuteKey] || 0,
+    errorRate: (anomalyState.requestCounts[minuteKey] || 0) > 0
+      ? Math.round(((anomalyState.errorCounts[minuteKey] || 0) / (anomalyState.requestCounts[minuteKey] || 1)) * 100)
+      : 0,
+    trackedIPs: Object.keys(anomalyState.ipTracking).length,
+    recentAnomalies: anomalyState.anomalies.slice(0, 10)
+  };
+}
+
+// PHASE 6 (Option E): A/B test management
+export function createABTest(testId, config) {
+  abTestConfig.tests[testId] = {
+    id: testId,
+    group: config.group || 'assistant',
+    variants: config.variants || [],
+    startedAt: new Date().toISOString(),
+    active: true,
+    metrics: {}
+  };
+  for (const v of abTestConfig.tests[testId].variants) {
+    abTestConfig.tests[testId].metrics[v.id || v.model] = {
+      requests: 0, successes: 0, failures: 0, totalLatency: 0, avgLatency: 0
+    };
+  }
+  return abTestConfig.tests[testId];
+}
+
+export function getABTest(testId) {
+  return abTestConfig.tests[testId] || null;
+}
+
+export function listABTests() {
+  return Object.values(abTestConfig.tests);
+}
+
+export function selectABVariant(testId) {
+  const test = abTestConfig.tests[testId];
+  if (!test || !test.active || !test.variants.length) return null;
+  // Weighted random selection
+  const totalWeight = test.variants.reduce((sum, v) => sum + (v.weight || 1), 0);
+  let random = Math.random() * totalWeight;
+  for (const variant of test.variants) {
+    random -= (variant.weight || 1);
+    if (random <= 0) return variant;
+  }
+  return test.variants[test.variants.length - 1];
+}
+
+export function recordABResult(testId, variantId, { ok, latencyMs }) {
+  const test = abTestConfig.tests[testId];
+  if (!test) return;
+  const metrics = test.metrics[variantId];
+  if (!metrics) return;
+  metrics.requests++;
+  if (ok) metrics.successes++;
+  else metrics.failures++;
+  metrics.totalLatency += latencyMs || 0;
+  metrics.avgLatency = metrics.requests > 0 ? Math.round(metrics.totalLatency / metrics.requests) : 0;
+  metrics.successRate = metrics.requests > 0 ? Number((metrics.successes / metrics.requests * 100).toFixed(1)) : 0;
+}
+
+export function getABTestResults(testId) {
+  const test = abTestConfig.tests[testId];
+  if (!test) return null;
+  const results = Object.entries(test.metrics).map(([variantId, m]) => ({
+    variant: variantId,
+    ...m,
+    score: m.requests > 0 ? (m.successRate * 10 - Math.min(m.avgLatency, 10000) / 1000) : 0
+  }));
+  results.sort((a, b) => b.score - a.score);
+  return { test, results, winner: results[0]?.variant || null };
+}
+
+export function stopABTest(testId) {
+  const test = abTestConfig.tests[testId];
+  if (test) test.active = false;
+  return test;
+}
+
+function constantTimeStrEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+export function verifyClientToken(candidate, env) {
+  const master = env?.GATEWAY_TOKEN;
+  if (!master || !candidate) return { ok: false };
+  if (constantTimeStrEq(candidate, master)) {
+    return { ok: true, isAdmin: true, id: 'master', label: 'Master Token', allowedGroups: null };
+  }
+
+  let matched = null;
+  for (const [tokKey, meta] of Object.entries(virtualTokens)) {
+    if (constantTimeStrEq(candidate, tokKey)) {
+      matched = meta;
+      break;
+    }
+  }
+  if (!matched || matched.revoked) return { ok: false };
+
+  const rpm = Number(matched.rpmLimit || 60);
+  if (rpm > 0) {
+    const now = Date.now();
+    const b = tokenRateBuckets.get(matched.id) || { windowStart: now, count: 0 };
+    if (now - b.windowStart > 60_000) {
+      b.windowStart = now;
+      b.count = 0;
+    }
+    b.count += 1;
+    tokenRateBuckets.set(matched.id, b);
+    if (b.count > rpm) {
+      return { ok: false, rateLimited: true, rpm };
+    }
+  }
+
+  return {
+    ok: true,
+    isAdmin: false,
+    id: matched.id,
+    label: matched.label,
+    allowedGroups: Array.isArray(matched.allowedGroups) && matched.allowedGroups.length ? matched.allowedGroups : null
+  };
+}
+
+
+export function listVirtualTokens() {
+  return Object.entries(virtualTokens).map(([tok, meta]) => ({
+    id: meta.id,
+    prefix: tok.slice(0, 12) + "...",
+    label: meta.label,
+    allowedGroups: meta.allowedGroups || ["all"],
+    rpmLimit: meta.rpmLimit || 60,
+    createdAt: meta.createdAt,
+    rpmLimit: meta.rpmLimit || 60,
+    createdAt: meta.createdAt,
+    revoked: Boolean(meta.revoked)
+  }));
+}
+
+export async function createVirtualToken(env, { label = 'Client Key', allowedGroups = [], rpmLimit = 60 }) {
+  const bytes = new Uint8Array(18);
+  crypto.getRandomValues(bytes);
+  const token = 'gw_v1_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  const id = 'vt_' + token.slice(6, 14);
+  virtualTokens[token] = {
+    id,
+    label: String(label || 'Client Key').slice(0, 50),
+    allowedGroups: Array.isArray(allowedGroups) ? allowedGroups.filter(Boolean) : [],
+    rpmLimit: Math.max(1, Number(rpmLimit) || 60),
+    createdAt: new Date().toISOString(),
+    revoked: false
+  };
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('tokens:v1', JSON.stringify(virtualTokens));
+    kvLoadedAt = Date.now();
+  }
+  return { id, token, ...virtualTokens[token] };
+}
+
+export async function revokeVirtualToken(env, id) {
+  let found = false;
+  for (const [tok, meta] of Object.entries(virtualTokens)) {
+    if (meta.id === id) {
+      delete virtualTokens[tok];
+      found = true;
+    }
+  }
+  if (found && env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('tokens:v1', JSON.stringify(virtualTokens));
+    kvLoadedAt = Date.now();
+  }
+  return found;
+}
+
+export function shouldAutoSyncCatalog() {
+  if (!dynamicCatalog.syncedAt) return true;
+  const ageMs = Date.now() - Date.parse(dynamicCatalog.syncedAt);
+  return !Number.isFinite(ageMs) || ageMs > 6 * 60 * 60 * 1000;
+}
+
+export function getStatusSnapshot(env) {
+  const providers = {};
+  for (const provider of Object.keys(PROVIDER_META)) {
+    const keys = parseKeysForProvider(env, provider);
+    const activeSlots = keys.filter((_, i) => !isKeyOnCooldown(provider, i)).length;
+    const activeCooldowns = [];
+    keys.forEach((_, i) => {
+      const c = cooldowns.get(keySlotId(provider, i));
+      if (c && Date.now() < c.until) {
+        activeCooldowns.push({
+          slot: i,
+          status: c.status,
+          reason: c.reason,
+          retryInSec: Math.ceil((c.until - Date.now()) / 1000)
+        });
+      }
+    });
+    const st = stats.get(provider) || { ok: 0, fail: 0, lastStatus: null, lastError: null, lastLatencyMs: null };
+    providers[provider] = {
+      label: PROVIDER_META[provider].label,
+      totalKeys: keys.length,
+      availableKeys: activeSlots,
+      kvKeysCount: (customKeysCache[provider] || []).length,
+      liveCatalogModels: (dynamicCatalog.liveProviderModels?.[provider] || []).length,
+      cooldowns: activeCooldowns,
+      ...st
+    };
+  }
+
+  const activeDeadModels = [];
+  const now = Date.now();
+  for (const [k, v] of deadModels.entries()) {
+    if (v.until > now) activeDeadModels.push({ model: k, status: v.status, reason: v.reason });
+  }
+
+  const perfSummary = [];
+  for (const [k, v] of modelPerf.entries()) {
+    perfSummary.push({ target: k, ...v });
+  }
+  perfSummary.sort((a, b) => (b.ewmaSuccess * 1000 - b.ewmaLatencyMs / 20) - (a.ewmaSuccess * 1000 - a.ewmaLatencyMs / 20));
+
+  return {
+    now: new Date().toISOString(),
+    bindings: {
+      workersAI: Boolean(env?.AI),
+      kvState: Boolean(env?.GATEWAY_KV)
+    },
+    telemetry,
+    quota: getQuotaSnapshot(),
+    activeStickySessions: sessionPins.size,
+    virtualTokenCount: Object.keys(virtualTokens).length,
+    recentLogs: recentLogs.slice(0, 20),
+    modelLeaderboard: perfSummary.slice(0, 20),
+    autoUpdate: {
+      syncedAt: dynamicCatalog.syncedAt,
+      sources: dynamicCatalog.sources,
+      changes: dynamicCatalog.changes || { added: [], pruned: [] },
+      deadModels: activeDeadModels,
+      groupDiscoveryCounts: {
+        assistant: dynamicCatalog.discoveredByGroup?.assistant?.length || 0,
+        agent: dynamicCatalog.discoveredByGroup?.agent?.length || 0,
+        coding: dynamicCatalog.discoveredByGroup?.coding?.length || 0,
+        text: dynamicCatalog.discoveredByGroup?.text?.length || 0,
+        pics: dynamicCatalog.discoveredByGroup?.pics?.length || 0
+      },
+      counts: {
+        openrouterFree: dynamicCatalog.discoveredFreeModels.openrouter.length,
+        xkiroFree: dynamicCatalog.discoveredFreeModels.xkiro.length,
+        github: dynamicCatalog.discoveredFreeModels.github.length
+      }
+    },
+    providers
+  };
+}
+
+// PHASE 1: Re-export quota functions for router access
+export { getKeyRpmLimit, setKeyRpmLimit, predictKeyExhaustion, getPredictedExhaustions };
+
+// PHASE 2: Re-export analytics functions
+export { getUsageAnalytics, getProviderHealthReport, checkExhaustionAlerts, getAlertHistory, recordAnalytics, getAnalyticsHistory };
+
+// PHASE 3: Re-export budget functions
+export { setProviderBudget, recordBudgetUsage, getBudgetStatus, shouldDowngradeModel, setGlobalDailyBudget, getBudgetAlerts };

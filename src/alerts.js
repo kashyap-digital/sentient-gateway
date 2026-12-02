@@ -171,3 +171,95 @@ export function emitAlert(ctx, eventKey, title, details = {}, dedupeMs = 6 * 60 
   const p = sendAlertNow(title, details).catch(() => {});
   if (ctx?.waitUntil) ctx.waitUntil(p);
 }
+
+/**
+ * Interactive Telegram Bot API Helpers (reuses alerts:v1 bot token & owner chatId allowlist).
+ */
+export function getTelegramBotCreds(env = null) {
+  const token = String(alertsConfig.telegramBotToken || env?.TELEGRAM_BOT_TOKEN || '').trim();
+  const ownerChatId = String(alertsConfig.telegramChatId || env?.TELEGRAM_CHAT_ID || '').trim();
+  return { token, ownerChatId };
+}
+
+export async function getTelegramWebhookSecret(env) {
+  const raw = String(env?.GATEWAY_TOKEN || alertsConfig.telegramBotToken || 'tg_gw_secret');
+  const data = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest)).slice(0, 20).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function tgCall(token, method, payload = {}) {
+  const r = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return await r.json().catch(() => ({ ok: false, status: r.status }));
+}
+
+export async function tgSendLongMessage(token, chatId, text, replyToMessageId = null) {
+  const full = String(text || '').trim() || '(empty response)';
+  const chunks = [];
+  for (let i = 0; i < full.length; i += 3800) chunks.push(full.slice(i, i + 3800));
+  for (let i = 0; i < chunks.length; i++) {
+    await tgCall(token, 'sendMessage', {
+      chat_id: chatId,
+      text: chunks[i],
+      ...(i === 0 && replyToMessageId ? { reply_to_message_id: replyToMessageId } : {})
+    }).catch(() => {});
+  }
+}
+
+export async function tgSendPhotoBase64(token, chatId, b64, mimeType = 'image/png', caption = '') {
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
+  const fd = new FormData();
+  fd.append('chat_id', String(chatId));
+  if (caption) fd.append('caption', caption.slice(0, 900));
+  fd.append('photo', new Blob([bytes], { type: mimeType }), `generated.${ext}`);
+  const r = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendPhoto`, {
+    method: 'POST',
+    body: fd
+  });
+  return await r.json().catch(() => ({ ok: false }));
+}
+
+export async function tgDownloadFile(token, fileId) {
+  const meta = await tgCall(token, 'getFile', { file_id: fileId });
+  const filePath = meta?.result?.file_path;
+  if (!meta?.ok || !filePath) return null;
+  const r = await fetch(`https://api.telegram.org/file/bot${encodeURIComponent(token)}/${filePath}`);
+  if (!r.ok) return null;
+  const buf = new Uint8Array(await r.arrayBuffer());
+  return { filePath, bytes: buf, contentType: r.headers.get('content-type') || 'application/octet-stream' };
+}
+
+export async function tgRegisterWebhook(env, origin) {
+  const { token } = getTelegramBotCreds(env);
+  if (!token) throw new Error('Telegram Bot Token is not configured in Alerts/KV yet');
+  const secretToken = await getTelegramWebhookSecret(env);
+  const webhookUrl = `${origin.replace(/\/+$/, '')}/telegram/webhook`;
+  const setRes = await tgCall(token, 'setWebhook', {
+    url: webhookUrl,
+    secret_token: secretToken,
+    allowed_updates: ['message']
+  });
+  await tgCall(token, 'setMyCommands', {
+    commands: [
+      { command: 'start', description: 'Welcome & current gateway settings' },
+      { command: 'model', description: 'Switch model (e.g. /model auto or groq:...)' },
+      { command: 'persona', description: 'Toggle Kawaii or Neutral persona' },
+      { command: 'skill', description: 'Pin a skill (or /skill auto)' },
+      { command: 'agent', description: 'Toggle Agentic Web/MCP tool mode (/agent on|off)' },
+      { command: 'img', description: 'Generate image via FLUX (/img sunset train)' },
+      { command: 'pipeline', description: 'Run Smart Pipeline (/pipeline <id> <text>)' },
+      { command: 'publish', description: 'Create Novel Publish Pack (/publish <ch> | <text>)' },
+      { command: 'cron', description: 'List or run cron schedules' },
+      { command: 'status', description: 'Live gateway health & Render status' },
+      { command: 'clear', description: 'Clear chat conversation history' }
+    ]
+  }).catch(() => {});
+  return { ok: Boolean(setRes?.ok), webhookUrl, telegram: setRes };
+}

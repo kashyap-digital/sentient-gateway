@@ -80,7 +80,14 @@ import {
   saveAlertsConfig,
   sendAlertNow,
   sendQuotaExhaustionAlert,
-  sendProviderHealthAlert
+  sendProviderHealthAlert,
+  getTelegramBotCreds,
+  getTelegramWebhookSecret,
+  tgCall,
+  tgSendLongMessage,
+  tgSendPhotoBase64,
+  tgDownloadFile,
+  tgRegisterWebhook
 } from './alerts.js';
 import {
   hydrateQuotaFromKV,
@@ -443,12 +450,17 @@ function applySkillToPayload(request, body, forcedGroup) {
     : (pCfg.defaultPersona || 'off');
 
   const isShortProbe = body?.max_tokens !== undefined && Number(body.max_tokens) <= 100;
+  const clientSysLen = (body?.messages || [])
+    .filter(m => m?.role === 'system' || m?.role === 'developer')
+    .reduce((acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 0), 0);
+  const hasRichClientSystem = clientSysLen > 1200;
+
   const applyKawaii = (reqPersona === 'kawaii' && explicitSkill?.id !== 'kawaii') && (
     Boolean(reqPersonaRaw && reqPersonaRaw.toLowerCase() === 'kawaii') ||
-    (!hasTools && !wantsJson && !isShortProbe)
+    (!hasTools && !wantsJson && !isShortProbe && !hasRichClientSystem)
   );
 
-  const detectedSkill = (!explicitSkill && pCfg.autoSkills && !wantsJson && !isShortProbe)
+  const detectedSkill = (!explicitSkill && pCfg.autoSkills && !wantsJson && !isShortProbe && !hasRichClientSystem)
     ? detectSkill(body.messages)
     : null;
   const activeSkill = explicitSkill || detectedSkill;
@@ -1013,6 +1025,245 @@ async function executeScheduleItem({ env, ctx, sched }) {
   return out;
 }
 
+const tgChatSessions = new Map(); // chatId -> { model, persona, skill, agentic, history: [] }
+
+function tgUint8ToBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function processTelegramUpdate({ env, ctx, update }) {
+  const { token, ownerChatId } = getTelegramBotCreds(env);
+  if (!token) return;
+  const msg = update?.message || update?.edited_message;
+  if (!msg || !msg.chat?.id) return;
+  const chatId = String(msg.chat.id);
+  if (ownerChatId && chatId !== String(ownerChatId)) {
+    await tgCall(token, 'sendMessage', { chat_id: chatId, text: 'Unauthorized chat. Owner allowlist enforced.' }).catch(() => {});
+    return;
+  }
+
+  let sess = tgChatSessions.get(chatId);
+  if (!sess) {
+    sess = { model: 'auto', persona: 'kawaii', skill: 'auto', agentic: true, history: [] };
+    tgChatSessions.set(chatId, sess);
+  }
+
+  let text = String(msg.text || msg.caption || '').trim();
+
+  // Handle Telegram Photo / Document / Voice attachments
+  let attachedImageUrl = null;
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    const largest = msg.photo[msg.photo.length - 1];
+    const dl = await tgDownloadFile(token, largest.file_id);
+    if (dl) {
+      attachedImageUrl = `data:image/jpeg;base64,${tgUint8ToBase64(dl.bytes)}`;
+      if (!text) text = 'Analyze or describe this image concisely.';
+    }
+  } else if (msg.voice || msg.audio) {
+    const fid = (msg.voice || msg.audio).file_id;
+    const dl = await tgDownloadFile(token, fid);
+    if (dl) {
+      await tgCall(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+      const fd = new FormData();
+      fd.append('file', new Blob([dl.bytes], { type: 'audio/ogg' }), 'voice.ogg');
+      const stt = await routeAudioTranscription({ env, formData: fd, audioBytes: dl.bytes });
+      if (stt.ok && stt.json?.text) {
+        text = stt.json.text.trim();
+        await tgCall(token, 'sendMessage', { chat_id: chatId, text: `[Heard]: ${text}` }).catch(() => {});
+      } else {
+        await tgSendLongMessage(token, chatId, `Could not transcribe voice note: ${stt.error || 'audio service busy'}`, msg.message_id);
+        return;
+      }
+    }
+  } else if (msg.document?.file_id && (msg.document.file_size || 0) <= 120_000) {
+    const dl = await tgDownloadFile(token, msg.document.file_id);
+    if (dl) {
+      const docText = new TextDecoder('utf-8', { fatal: false }).decode(dl.bytes).slice(0, 14000);
+      text = `${text ? text + '\n\n' : ''}[Attached File: ${msg.document.file_name || 'file'}]\n${docText}`;
+    }
+  }
+
+  if (!text) return;
+
+  // Handle Slash Commands
+  if (text.startsWith('/')) {
+    const parts = text.split(/\s+/);
+    const cmd = parts[0].toLowerCase().split('@')[0];
+    const arg = text.slice(parts[0].length).trim();
+
+    if (cmd === '/start' || cmd === '/help') {
+      await tgSendLongMessage(token, chatId, [
+        '✿ Jarvis Telegram Gateway Ready!',
+        `• Model: ${sess.model} | Persona: ${sess.persona}`,
+        `• Skill: ${sess.skill} | Agentic Web/MCP: ${sess.agentic ? 'ON' : 'OFF'}`,
+        '',
+        'Commands:',
+        '/model <id|auto> — Switch model',
+        '/persona <kawaii|off> — Switch persona',
+        '/skill <id|auto|off> — Pin/auto skill',
+        '/agent <on|off> — Toggle Web/Tool agent loop',
+        '/img <prompt> — Generate image (FLUX)',
+        '/pipeline <id> <input> — Run smart pipeline',
+        '/publish <title> | <text> — Novel Publish Pack',
+        '/cron [run <id>] — List or trigger cron jobs',
+        '/status — Server, Render & quota health',
+        '/clear — Reset chat memory'
+      ].join('\n'), msg.message_id);
+      return;
+    }
+    if (cmd === '/clear') {
+      sess.history = [];
+      await tgSendLongMessage(token, chatId, '✿ Chat history cleared.', msg.message_id);
+      return;
+    }
+    if (cmd === '/model') {
+      sess.model = arg || 'auto';
+      await tgSendLongMessage(token, chatId, `✓ Model set to: ${sess.model}`, msg.message_id);
+      return;
+    }
+    if (cmd === '/persona') {
+      sess.persona = arg.toLowerCase() === 'off' ? 'off' : 'kawaii';
+      await tgSendLongMessage(token, chatId, `✓ Persona set to: ${sess.persona}`, msg.message_id);
+      return;
+    }
+    if (cmd === '/skill') {
+      sess.skill = arg || 'auto';
+      await tgSendLongMessage(token, chatId, `✓ Skill set to: ${sess.skill}`, msg.message_id);
+      return;
+    }
+    if (cmd === '/agent') {
+      sess.agentic = arg.toLowerCase() !== 'off';
+      await tgSendLongMessage(token, chatId, `✓ Agentic Web/Tool mode: ${sess.agentic ? 'ON' : 'OFF'}`, msg.message_id);
+      return;
+    }
+    if (cmd === '/status') {
+      const snap = getStatusSnapshot(env);
+      const lines = [
+        `Server OK | Epoch v${snap.evolution?.epoch || 1}`,
+        `Workers AI Neurons: ${snap.quota?.workersAiNeuronsToday || 0}/${snap.quota?.workersAiSoftCap || 8500}`,
+        `Render Bridge: ${snap.renderBridge?.configured ? (snap.renderBridge.warm ? 'WARM' : 'IDLE') : 'not configured'}`,
+        `Top Fast Model: ${snap.modelLeaderboard?.[0]?.target || 'auto'} (${snap.modelLeaderboard?.[0]?.ewmaLatencyMs || '-'}ms)`,
+        `Requests: ${snap.telemetry?.totalRequests || 0} (OK: ${snap.telemetry?.ok || 0})`
+      ];
+      await tgSendLongMessage(token, chatId, lines.join('\n'), msg.message_id);
+      return;
+    }
+    if (cmd === '/img') {
+      if (!arg) { await tgSendLongMessage(token, chatId, 'Usage: /img <prompt>', msg.message_id); return; }
+      await tgCall(token, 'sendChatAction', { chat_id: chatId, action: 'upload_photo' }).catch(() => {});
+      const pic = await routeImageGeneration({ env, ctx, prompt: arg });
+      if (!pic.ok || !pic.json?.data?.[0]?.b64_json) {
+        await tgSendLongMessage(token, chatId, `Image failed: ${pic.error}`, msg.message_id);
+        return;
+      }
+      await tgSendPhotoBase64(token, chatId, pic.json.data[0].b64_json, pic.json.data[0].mime_type || 'image/png', `${pic.provider}/${pic.model}`);
+      return;
+    }
+    if (cmd === '/pipeline') {
+      const [pId, ...rest] = arg.split(/\s+/);
+      if (!pId) {
+        await tgSendLongMessage(token, chatId, 'Pipelines:\n' + listPipelines().map(p => `• ${p.id} — ${p.name}`).join('\n'), msg.message_id);
+        return;
+      }
+      await tgCall(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+      const pRes = await runSmartPipeline({ env, ctx, pipelineOrId: pId, input: rest.join(' ') || 'Summarize gateway capabilities' });
+      await tgSendLongMessage(token, chatId, pRes.ok ? `[${pId} | ${pRes.durationMs}ms]\n${pRes.output}` : `Pipeline error: ${pRes.error}`, msg.message_id);
+      return;
+    }
+    if (cmd === '/publish') {
+      const [titlePart, ...bodyParts] = arg.split('|');
+      const bodyTxt = bodyParts.join('|').trim() || titlePart;
+      if (!bodyTxt) { await tgSendLongMessage(token, chatId, 'Usage: /publish Chapter Title | Chapter text...', msg.message_id); return; }
+      await tgCall(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+      const prep = await generateAndStorePublishPack({ env, ctx, title: titlePart?.trim(), content: bodyTxt });
+      await tgSendLongMessage(token, chatId, prep.ok
+        ? `✓ Pack Ready: ${prep.pack.title}\nTags: ${(prep.pack.tags || []).join(', ')}\n\nTeaser:\n${prep.pack.announcementPost}\n\nOpen /dashboard -> Copy Royal Road HTML!`
+        : `Publish-prep failed: ${prep.error}`, msg.message_id);
+      return;
+    }
+    if (cmd === '/cron') {
+      const sub = arg.split(/\s+/);
+      if (sub[0] === 'run' && sub[1]) {
+        const s = listSchedules().find(x => x.id === sub[1]);
+        if (!s) { await tgSendLongMessage(token, chatId, `Schedule not found: ${sub[1]}`, msg.message_id); return; }
+        const r = await executeScheduleItem({ env, ctx, sched: s });
+        await tgSendLongMessage(token, chatId, `Cron [${s.id}] ${r.ok ? 'OK' : 'FAIL'}: ${r.summary}`, msg.message_id);
+        return;
+      }
+      const list = listSchedules();
+      await tgSendLongMessage(token, chatId, list.length
+        ? list.map(s => `• ${s.id} [${s.taskType}] ${s.enabled ? 'ON' : 'PAUSED'} — ${s.lastStatus || 'pending'}`).join('\n')
+        : 'No scheduled jobs yet. Add one in /dashboard!', msg.message_id);
+      return;
+    }
+  }
+
+  // Regular chat / multimodal / URL agent turn
+  await tgCall(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+  const userContent = attachedImageUrl
+    ? [{ type: 'text', text }, { type: 'image_url', image_url: { url: attachedImageUrl } }]
+    : text;
+
+  const msgsPayload = [...sess.history, { role: 'user', content: userContent }];
+  const hasUrl = /https?:\/\/[^\s]+/i.test(text);
+  const useAgent = !attachedImageUrl && (sess.agentic || hasUrl);
+
+  let reply = '';
+  let footer = '';
+  if (useAgent) {
+    const skilled = applySkillToPayload(new Request('https://gateway.internal/tg'), {
+      model: sess.model,
+      persona: sess.persona,
+      ...(sess.skill !== 'auto' && sess.skill !== 'off' ? { skill: sess.skill } : {}),
+      messages: msgsPayload
+    }, null);
+    const agRes = await runGatewayAgentLoop({
+      env,
+      ctx,
+      messages: skilled.body.messages,
+      group: 'agent',
+      maxSteps: 5,
+      sessionKey: `tg:${chatId}`
+    });
+    if (!agRes.ok) {
+      await tgSendLongMessage(token, chatId, `Error: ${agRes.error}`, msg.message_id);
+      return;
+    }
+    reply = agRes.reply || '(done)';
+    footer = `\n\n[${agRes.provider}/${agRes.model}${agRes.toolTrace?.length ? ` · ${agRes.toolTrace.length} tool(s)` : ''}]`;
+  } else {
+    const skilled = applySkillToPayload(new Request('https://gateway.internal/tg'), {
+      model: sess.model,
+      persona: sess.persona,
+      ...(sess.skill !== 'auto' && sess.skill !== 'off' ? { skill: sess.skill } : {}),
+      messages: msgsPayload,
+      max_tokens: 1500
+    }, null);
+    const res = await routeChatCompletion({
+      env,
+      ctx,
+      payload: skilled.body,
+      sessionKey: `tg:${chatId}`
+    });
+    if (!res.ok) {
+      await tgSendLongMessage(token, chatId, `Error: ${res.error}`, msg.message_id);
+      return;
+    }
+    reply = res.json?.choices?.[0]?.message?.content || '(empty reply)';
+    footer = `\n\n[${res.provider}/${res.model} · ${res.latencyMs}ms]`;
+  }
+
+  sess.history.push({ role: 'user', content: typeof userContent === 'string' ? text : `[Image attached] ${text}` });
+  sess.history.push({ role: 'assistant', content: reply });
+  if (sess.history.length > 16) sess.history = sess.history.slice(-16);
+
+  await tgSendLongMessage(token, chatId, `${reply}${footer}`, msg.message_id);
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -1038,11 +1289,59 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
-    if (request.method === 'GET' && path === '/dashboard') {
-      return new Response(renderDashboardHTML(), {
+    if (request.method === 'GET' && path === '/manifest.webmanifest') {
+      return jsonResponse({
+        name: 'Sentient AI Gateway',
+        short_name: 'Sentient AI',
+        start_url: '/app',
+        display: 'standalone',
+        background_color: '#0b1020',
+        theme_color: '#f38020',
+        description: 'AI Chat WebApp, Agentic Browser Tools, Pipelines & Server Studio'
+      });
+    }
+
+    if (request.method === 'GET' && path === '/app') {
+      return new Response(renderDashboardHTML('chat'), {
         status: 200,
         headers: { 'Content-Type': 'text/html; charset=utf-8' }
       });
+    }
+
+    if (request.method === 'GET' && path === '/dashboard') {
+      return new Response(renderDashboardHTML('studio'), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      });
+    }
+
+    // Content-negotiated root homepage: serve AI WebApp to browsers, JSON health to API/curl clients
+    const wantsHtmlRoot = request.method === 'GET'
+      && path === '/'
+      && (request.headers.get('accept') || '').includes('text/html')
+      && !request.headers.get('authorization')
+      && !request.headers.get('x-api-key');
+    if (wantsHtmlRoot) {
+      return new Response(renderDashboardHTML('chat'), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      });
+    }
+
+    if (request.method === 'POST' && path === '/telegram/webhook') {
+      const { token } = getTelegramBotCreds(env);
+      if (!token) return jsonResponse({ ok: false, error: 'Telegram bot not configured' }, 503);
+      const expectedSecret = await getTelegramWebhookSecret(env);
+      const suppliedSecret = request.headers.get('x-telegram-bot-api-secret-token') || '';
+      if (suppliedSecret !== expectedSecret) {
+        return jsonResponse({ ok: false, error: 'Invalid Telegram secret token' }, 401);
+      }
+      let update;
+      try { update = await request.json(); } catch { return jsonResponse({ ok: false }, 400); }
+      const p = processTelegramUpdate({ env, ctx, update }).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p);
+      else await p;
+      return jsonResponse({ ok: true });
     }
 
     if (request.method === 'GET' && (path === '/' || path === '/health')) {
@@ -1540,6 +1839,22 @@ export default {
           await sendAlertNow(msg, { packId: res.pack.id, summary: res.pack.summary }).catch(() => {});
         }
         return jsonResponse(res, res.ok ? 200 : (res.status || 503));
+      }
+      if (request.method === 'GET' && path === '/v1/admin/telegram/webhook') {
+        const creds = getTelegramBotCreds(env);
+        let webhookInfo = null;
+        if (creds.token) {
+          webhookInfo = await tgCall(creds.token, 'getWebhookInfo', {}).catch(() => null);
+        }
+        return jsonResponse({ ok: true, configured: Boolean(creds.token), hasOwnerChatId: Boolean(creds.ownerChatId), webhookInfo });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/telegram/webhook') {
+        try {
+          const res = await tgRegisterWebhook(env, url.origin);
+          return jsonResponse(res, res.ok ? 200 : 502);
+        } catch (err) {
+          return jsonResponse({ ok: false, error: err.message }, 400);
+        }
       }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.

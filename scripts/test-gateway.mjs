@@ -831,10 +831,10 @@ async function run() {
     console.log(`✓ Tool Continuity & finish_reason [${tcTarget}] -> actual=${r.headers.get('x-gateway-provider')}:${r.headers.get('x-gateway-model')} chunks=${chunks.length} finish=${hasFinish}`);
   }
 
-  // 34. Universal Skills (all domains), Kawaii Persona & Universal Tool-Call Adoptability
+  // 34. Core Skills, Kawaii Persona & Universal Tool-Call Adoptability
   {
     const skAll = await api('/v1/skills').then(r => r.json());
-    assert.ok((skAll.skills || []).length >= 20, `Expected >=20 multi-domain skills, got ${skAll.skills?.length}`);
+    assert.ok((skAll.skills || []).length >= 12, `Expected >=12 curated skills, got ${skAll.skills?.length}`);
 
     const persGet = await api('/v1/admin/persona');
     assert.equal(persGet.status, 200);
@@ -1170,6 +1170,40 @@ async function run() {
     assert.ok(pubJ.pack?.scribbleHubHtml?.length > 20, 'Missing ScribbleHub HTML');
     assert.ok(pubJ.pack?.inkstoneText?.includes('switching lever'), 'Missing Inkstone text');
     console.log(`✓ Novel Publish-Prep Pack [Ch ${pubJ.pack.chapterNumber}, tags=${(pubJ.pack.tags || []).length}, duration=${pubJ.pack.durationMs}ms]`);
+  }
+
+  // 43. Modern WebApp UI, PWA Manifest & Interactive Telegram Bot Endpoints
+  {
+    const htmlHome = await fetch(`${BASE}/`, { headers: { Accept: 'text/html' } });
+    assert.equal(htmlHome.status, 200);
+    const homeBody = await htmlHome.text();
+    assert.ok(homeBody.includes('Sentient AI') && homeBody.includes('renderMarkdown'), 'Expected WebApp HTML at GET / with Accept: text/html');
+
+    const appPage = await fetch(`${BASE}/app`);
+    assert.equal(appPage.status, 200);
+    const appBody = await appPage.text();
+    assert.ok(appBody.includes('chatMessages') && appBody.includes('studioView'), 'Expected WebApp & Studio shells at GET /app');
+
+    const manifestRes = await fetch(`${BASE}/manifest.webmanifest`);
+    assert.equal(manifestRes.status, 200);
+    const manifestJson = await manifestRes.json();
+    assert.ok(manifestJson.name && manifestJson.start_url === '/app', 'Invalid PWA manifest');
+
+    const tgStatusRes = await api('/v1/admin/telegram/webhook');
+    assert.equal(tgStatusRes.status, 200);
+    const tgStatus = await tgStatusRes.json();
+    assert.equal(tgStatus.ok, true);
+
+    const tgBadSecret = await fetch(`${BASE}/telegram/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': 'invalid-secret-token-for-test',
+      },
+      body: JSON.stringify({ update_id: 1, message: { chat: { id: 1 }, text: '/start' } }),
+    });
+    assert.equal(tgBadSecret.status, 401, `Expected 401 on invalid Telegram webhook secret, got ${tgBadSecret.status}`);
+    console.log(`✓ WebApp UI (/ + /app + manifest) & Telegram Webhook Guard [tgConfigured=${!!tgStatus.configured}]`);
   }
 
   console.log('\nAll gateway checks passed!');

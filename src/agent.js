@@ -19,7 +19,8 @@ import {
   resolveRenderEndpoint,
   noteRenderBridgePing,
   getServerManagerConfig,
-  savePublishPack
+  savePublishPack,
+  listSchedules
 } from './state.js';
 import { executeStructuredJson } from './structured.js';
 
@@ -63,8 +64,58 @@ const BUILTIN_AGENT_TOOLS = [
         required: ['prompt']
       }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch and extract clean readable text and title from any public https:// webpage URL.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Public http/https URL to fetch' },
+          maxChars: { type: 'integer', default: 10000 }
+        },
+        required: ['url']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'gateway_list_schedules',
+      description: 'List active recurring cron schedules configured in the gateway.',
+      parameters: { type: 'object', properties: {} }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'gateway_run_pipeline_step',
+      description: 'Execute a named multi-stage Smart Pipeline (e.g. deep-intent-research, code-audit-fix, novel-publish-prep) with input text.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pipelineId: { type: 'string' },
+          input: { type: 'string' }
+        },
+        required: ['pipelineId', 'input']
+      }
+    }
   }
 ];
+
+function isSafeWebFetchUrl(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return false; }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+  const h = u.hostname.toLowerCase();
+  return !(
+    h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal') ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) ||
+    /^169\.254\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^0\./.test(h)
+  );
+}
 
 async function executeAgentTool(env, ctx, name, args, remoteToolMap) {
   if (name === 'gateway_status') {
@@ -76,6 +127,8 @@ async function executeAgentTool(env, ctx, name, args, remoteToolMap) {
         softCap: snap.quota?.workersAiSoftCap,
         savedTokensEst: snap.quota?.savedTokensEst
       },
+      renderBridge: snap.renderBridge,
+      evolution: snap.evolution,
       autoUpdate: snap.autoUpdate?.groupDiscoveryCounts
     });
   }
@@ -91,7 +144,49 @@ async function executeAgentTool(env, ctx, name, args, remoteToolMap) {
   if (name === 'gateway_generate_image') {
     const r = await routeImageGeneration({ env, ctx, prompt: String(args?.prompt || '') });
     if (!r.ok) return JSON.stringify({ error: r.error });
-    return JSON.stringify({ provider: r.provider, model: r.model, b64_len: r.json?.data?.[0]?.b64_json?.length || 0 });
+    return JSON.stringify({
+      provider: r.provider,
+      model: r.model,
+      b64_len: r.json?.data?.[0]?.b64_json?.length || 0,
+      mime_type: r.json?.data?.[0]?.mime_type || 'image/png',
+      note: 'Image generated successfully'
+    });
+  }
+  if (name === 'web_fetch') {
+    const url = String(args?.url || '').trim();
+    if (!isSafeWebFetchUrl(url)) return JSON.stringify({ error: 'Invalid or private URL blocked' });
+    const maxChars = Math.min(20000, Math.max(500, Number(args?.maxChars || 10000)));
+    // Prefer Render Companion web extractor if online, fallback to Edge fetch
+    const off = await tryOffloadToRender({
+      env, ctx, path: '/mcp',
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'render_fetch_web', arguments: { url, maxChars } } },
+      timeoutMs: 8000
+    });
+    if (off.offloaded && off.json?.result?.content?.[0]?.text) {
+      return off.json.result.content[0].text;
+    }
+    try {
+      const r = await fetch(url, { headers: { 'User-Agent': 'SentientGateway/2.1' }, signal: AbortSignal.timeout(8000) });
+      const html = await r.text();
+      const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim();
+      const text = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, maxChars);
+      return JSON.stringify({ status: r.status, via: 'edge', url, title, text });
+    } catch (err) {
+      return JSON.stringify({ error: err?.message || 'Web fetch failed' });
+    }
+  }
+  if (name === 'gateway_list_schedules') {
+    return JSON.stringify(listSchedules());
+  }
+  if (name === 'gateway_run_pipeline_step') {
+    const res = await runSmartPipeline({ env, ctx, pipelineOrId: String(args?.pipelineId || ''), input: String(args?.input || '') });
+    return JSON.stringify({ ok: res.ok, output: res.output || res.error, durationMs: res.durationMs });
   }
 
   const remote = remoteToolMap.get(name);

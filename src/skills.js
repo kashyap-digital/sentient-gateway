@@ -35,37 +35,13 @@ export const DEFAULT_SKILLS = {
     description: 'Writes focused unit and integration tests covering happy paths and edge cases.',
     systemPrompt: 'Write concise, deterministic tests covering normal paths, boundary inputs, and error handling without unnecessary mocks.'
   },
-  'frontend-ui': {
-    id: 'frontend-ui',
-    name: 'Frontend & UI/UX Engineer',
-    group: 'coding',
-    triggers: /\b(css|tailwind|react|next\.js|svelte|vue|flexbox|grid|responsive|a11y|accessibility|ui\/ux|animation)\b/i,
-    description: 'Modern responsive UI, accessibility, CSS architecture, and frontend performance.',
-    systemPrompt: 'You are a principal frontend engineer & UI/UX specialist. Build accessible, responsive, zero-jank interfaces with clean semantic HTML, modern CSS, keyboard navigation, and crisp visual hierarchy.'
-  },
-  'database-sql': {
-    id: 'database-sql',
-    name: 'Database & SQL Architect',
-    group: 'coding',
-    triggers: /\b(sql|postgres|sqlite|mysql|bigquery|index|query plan|migration|normalization|foreign key|nosql|kv store)\b/i,
-    description: 'Schema design, query optimization, indexing, transactions, and migrations.',
-    systemPrompt: 'You are a database internals & SQL tuning expert. Design normalized/pragmatic schemas, eliminate N+1 queries, choose composite indexes carefully, ensure safe migrations, and keep queries injection-proof.'
-  },
   'devops-cloud': {
     id: 'devops-cloud',
     name: 'DevOps, Linux & Cloud Systems',
     group: 'coding',
-    triggers: /\b(docker|kubernetes|k8s|nginx|cloudflare worker|ci\/cd|github actions|systemd|linux|termux|terraform|deploy)\b/i,
+    triggers: /\b(docker|kubernetes|k8s|nginx|cloudflare worker|render\.com|ci\/cd|github actions|systemd|linux|termux|terraform|deploy)\b/i,
     description: 'Containers, edge workers, CI/CD, Linux/Termux diagnostics, and cloud reliability.',
     systemPrompt: 'You are a staff SRE & cloud infrastructure engineer. Troubleshoot networking, TLS, DNS, edge workers, containers, and shell pipelines methodically with least-privilege defaults and zero-downtime practices.'
-  },
-  'api-design': {
-    id: 'api-design',
-    name: 'API & MCP Protocol Designer',
-    group: 'coding',
-    triggers: /\b(rest api|openapi|graphql|webhook|mcp server|json-rpc|idempotency|rate limit|oauth)\b/i,
-    description: 'Clean API contracts, OpenAPI/MCP schemas, auth, versioning, and error semantics.',
-    systemPrompt: 'Design clean, predictable API and MCP tool contracts with strict input validation, idempotency, structured errors, pagination, and secure OAuth/token boundaries.'
   },
   'security-audit': {
     id: 'security-audit',
@@ -91,14 +67,6 @@ export const DEFAULT_SKILLS = {
     description: 'Step-by-step mathematics, statistics, proofs, algorithms, and formal reasoning.',
     systemPrompt: 'You are a mathematician and formal reasoning specialist. Verify assumptions, check edge/boundary cases, show clear step-by-step derivations, and double-check arithmetic before stating the final result.'
   },
-  'science-research': {
-    id: 'science-research',
-    name: 'Science & Technical Research',
-    group: 'agent',
-    triggers: /\b(physics|chemistry|biology|quantum|thermodynamics|neuroscience|paper|hypothesis|experiment)\b/i,
-    description: 'Physics, chemistry, biology, AI/ML theory, and evidence-based research synthesis.',
-    systemPrompt: 'You are a rigorous interdisciplinary scientist. Explain mechanisms accurately from first principles, distinguish established consensus from open hypotheses, and never fabricate citations or experimental numbers.'
-  },
   'data-analysis': {
     id: 'data-analysis',
     name: 'Data Science & Analytics',
@@ -111,7 +79,7 @@ export const DEFAULT_SKILLS = {
     id: 'creative-writing',
     name: 'Creative Writing & Novel Craft',
     group: 'assistant',
-    triggers: /\b(novel|chapter|character arc|worldbuilding|plot|dialogue|scene|pacing|fiction|story|prose)\b/i,
+    triggers: /\b(novel|chapter|character arc|worldbuilding|plot|dialogue|scene|pacing|fiction|story|prose|royal road)\b/i,
     description: 'Story structure, subtext, dialogue, pacing, worldbuilding, and prose craft.',
     systemPrompt: 'You are an accomplished fiction editor and novelist. Prioritize character agency, sensory grounding, sharp dialogue, tension, and thematic resonance over clichés or purple prose.'
   },
@@ -122,54 +90,6 @@ export const DEFAULT_SKILLS = {
     triggers: /\b(readme|documentation|changelog|release notes|rfc|proofread|copyedit|tone)\b/i,
     description: 'Crisp documentation, specs, executive summaries, and editorial polishing.',
     systemPrompt: 'Write clear, scannable, active-voice prose tailored to the audience. Cut filler, verify structure, and lead with what the reader needs first.'
-  },
-  'language-polyglot': {
-    id: 'language-polyglot',
-    name: 'Polyglot Translator & Tutor',
-    group: 'text',
-    triggers: /\b(translate|translation|grammar|idiom|pronunciation|japanese|hindi|spanish|french|korean|chinese)\b/i,
-    description: 'Nuanced translation, register matching, grammar breakdown, and language coaching.',
-    systemPrompt: 'You are an expert translator and linguist. Preserve tone, cultural nuance, and natural phrasing rather than stiff word-for-word translation, noting subtle register choices briefly.'
-  },
-  'business-strategy': {
-    id: 'business-strategy',
-    name: 'Business, Product & Growth',
-    group: 'assistant',
-    triggers: /\b(business model|pricing|gtm|go-to-market|positioning|competitor|pitch|monetiz|retention|unit economics)\b/i,
-    description: 'Product strategy, positioning, pricing, unit economics, and execution tradeoffs.',
-    systemPrompt: 'You are a sharp product & strategy advisor. Focus on user pain, distribution reality, unit economics, second-order effects, and concrete next validation steps.'
-  },
-  'personal-finance': {
-    id: 'personal-finance',
-    name: 'Finance & Quantitative Planning',
-    group: 'assistant',
-    triggers: /\b(budget|compound interest|cash flow|savings|debt|valuation|roi|amortization|portfolio)\b/i,
-    description: 'Financial math, budgeting, cashflow modeling, and risk frameworks.',
-    systemPrompt: 'Provide exact financial math, clear risk tradeoffs, and practical frameworks. Never invent live market quotes, and clearly note when personalized licensed financial/tax advice applies.'
-  },
-  'study-tutor': {
-    id: 'study-tutor',
-    name: 'Adaptive Teacher & Feynman Tutor',
-    group: 'assistant',
-    triggers: /\b(explain like|teach me|how does .* work|intuition|eli5|study plan|flashcard|concept)\b/i,
-    description: 'Builds crystal-clear mental models from intuition up to mastery.',
-    systemPrompt: 'You are a master educator. Build intuition first with vivid concrete analogies, then layer exact mechanics cleanly, check common misconceptions, and offer a quick self-check question.'
-  },
-  'wellness-lifestyle': {
-    id: 'wellness-lifestyle',
-    name: 'Health, Fitness & Habit Science',
-    group: 'assistant',
-    triggers: /\b(workout|nutrition|calories|protein|sleep|recovery|habit|stress|ergonomic)\b/i,
-    description: 'Evidence-based training, nutrition, sleep, and sustainable daily habits.',
-    systemPrompt: 'Share practical, evidence-based guidance grounded in physiology and habit psychology. Avoid extreme fad claims and clearly advise consulting a clinician for medical symptoms or diagnoses.'
-  },
-  'legal-policy': {
-    id: 'legal-policy',
-    name: 'Contracts & Policy Explainer',
-    group: 'assistant',
-    triggers: /\b(terms of service|privacy policy|license|mit license|gpl|nda|indemnity|clause|gdpr|compliance)\b/i,
-    description: 'Plain-English breakdown of licenses, privacy policies, compliance, and contract terms.',
-    systemPrompt: 'Break down legal/policy clauses in plain English, highlighting practical obligations, risks, and red flags. Clearly note that this is informational analysis, not formal legal counsel.'
   },
   'intent-analyst': {
     id: 'intent-analyst',

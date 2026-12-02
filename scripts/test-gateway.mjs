@@ -907,6 +907,82 @@ async function run() {
     console.log(`✓ Fast-Thinking & Verified Tool Gate [auto] -> provider=${fastRes.headers.get('x-gateway-provider')} model=${fastRes.headers.get('x-gateway-model')} tool=${toolNames[0]} (${latency}ms)`);
   }
 
+  // 36. Cross-Client Compatibility: Responses API (/v1/responses), count_tokens, /v1/models/:id & Dynamic CORS
+  {
+    const corsRes = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://chat.example.com',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization,x-stainless-timeout,anthropic-beta'
+      }
+    });
+    assert.equal(corsRes.status, 204);
+    assert.ok(corsRes.headers.get('access-control-allow-headers')?.includes('x-stainless-timeout'), 'CORS preflight must echo SDK headers');
+
+    const modAuto = await api('/v1/models/auto');
+    assert.equal(modAuto.status, 200);
+    const modAutoJson = await modAuto.json();
+    assert.equal(modAutoJson.id, 'auto');
+
+    const tokRes = await api('/v1/messages/count_tokens', {
+      body: { system: 'Helpful', messages: [{ role: 'user', content: 'Hello world from Claude Code!' }] }
+    });
+    assert.equal(tokRes.status, 200);
+    const tokJson = await tokRes.json();
+    assert.ok(tokJson.input_tokens > 0);
+
+    const respJsonRes = await api('/v1/responses', {
+      body: { model: 'auto', instructions: 'Reply concisely.', input: 'Say OK in one word.', max_output_tokens: 60 }
+    });
+    assert.equal(respJsonRes.status, 200);
+    const respJson = await respJsonRes.json();
+    assert.equal(respJson.object, 'response');
+    assert.ok(Array.isArray(respJson.output) && respJson.output.length > 0);
+
+    const respSseRes = await api('/v1/responses', {
+      body: { model: 'auto', stream: true, input: 'Say HI once.', max_output_tokens: 60 }
+    });
+    assert.equal(respSseRes.status, 200);
+    const respSseText = await respSseRes.text();
+    assert.ok(respSseText.includes('event: response.completed'), 'Responses SSE must emit response.completed');
+    console.log(`✓ Cross-Client Compatibility [CORS, /v1/models/auto, count_tokens=${tokJson.input_tokens}, /v1/responses JSON+SSE]`);
+  }
+
+  // 37. Strong Multi-Turn Intent Catching + Deep Analysis + Multi-System/Sanitized Schema Defense
+  {
+    const intentRes = await api('/v1/chat/completions', {
+      body: {
+        model: 'auto',
+        no_cache: true,
+        max_tokens: 180,
+        messages: [
+          { role: 'system', content: 'Client system prompt A.' },
+          { role: 'developer', content: 'Client developer prompt B.' },
+          { role: 'user', content: 'check my novel status in novel land' },
+          { role: 'assistant', content: '' },
+          { role: 'user', content: 'i mean novelland mcp server' }
+        ]
+      }
+    });
+    assert.equal(intentRes.status, 200);
+    assert.equal(intentRes.headers.get('x-gateway-skill'), 'intent-analyst');
+
+    const deepRes = await api('/v1/chat/completions', {
+      body: {
+        model: 'auto',
+        no_cache: true,
+        max_tokens: 200,
+        messages: [
+          { role: 'user', content: 'Analyze every scenario and root cause of failure modes in an edge proxy in 3 bullets.' }
+        ]
+      }
+    });
+    assert.equal(deepRes.status, 200);
+    assert.equal(deepRes.headers.get('x-gateway-skill'), 'deep-analysis');
+    console.log(`✓ Intent & Analysis Skills [intent-analyst + deep-analysis + multi-system sanitization]`);
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

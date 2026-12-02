@@ -1162,6 +1162,30 @@ export function applyQuotaSaver(payload, group, intent, groupDefaultMax = 4096) 
     }
   }
 
+  // 2d. Emergency sliding-window trim for 95k+ token sessions so huge chats still fit free-tier windows
+  const EMERGENCY_SLIDING_TOKENS = 95000;
+  if (quotaConfig.compactHistory && intent?.estimatedTokens > EMERGENCY_SLIDING_TOKENS && Array.isArray(working.messages) && working.messages.length > 14) {
+    const msgs = working.messages;
+    const head = msgs.slice(0, 2);
+    let tailStart = Math.max(2, msgs.length - 10);
+    // Avoid slicing in the middle of an assistant tool_calls -> tool result sequence
+    while (tailStart > 2 && msgs[tailStart]?.role === 'tool') tailStart--;
+    const dropped = tailStart - 2;
+    if (dropped > 0) {
+      const droppedChars = msgs.slice(2, tailStart).reduce((acc, m) => acc + JSON.stringify(m).length, 0);
+      const marker = {
+        role: 'system',
+        content: `[Gateway emergency context trim: omitted ${dropped} stale middle turns (~${Math.ceil(droppedChars / 3.8)} tokens) to stay within model context limits]`
+      };
+      compacted = true;
+      const winTokens = Math.ceil(droppedChars / 3.8);
+      savedTokens += winTokens;
+      quotaState.savedTokensEst += winTokens;
+      quotaState.compactedRequests += 1;
+      working = { ...working, messages: [...head, marker, ...msgs.slice(tailStart)] };
+    }
+  }
+
   return { payload: working, savedTokens, clampedMaxTokens, compacted };
 }
 

@@ -48,7 +48,10 @@ export function sanitizeToolSchema(schema, depth = 0, defs = null) {
     'additionalProperties', 'strict', 'propertyNames', 'examples', 'default',
     'allOf', 'not', 'if', 'then', 'else', 'dependentRequired', 'dependentSchemas',
     'patternProperties', 'dependencies', 'readOnly', 'writeOnly', 'deprecated',
-    'title', 'contentEncoding', 'contentMediaType'
+    'title', 'contentEncoding', 'contentMediaType',
+    'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength',
+    'pattern', 'minItems', 'maxItems', 'uniqueItems', 'minProperties', 'maxProperties',
+    'nullable', 'discriminator', 'xml', 'externalDocs'
   ]);
   const out = {};
   for (const [k, v] of Object.entries(schema)) {
@@ -65,7 +68,8 @@ export function sanitizeToolSchema(schema, depth = 0, defs = null) {
         out.properties[pk] = sanitizeToolSchema(pv, depth + 1, activeDefs);
       }
     } else if (k === 'items' && v && typeof v === 'object') {
-      out.items = sanitizeToolSchema(v, depth + 1, activeDefs);
+      const itemSchema = Array.isArray(v) ? (v[0] || { type: 'string' }) : v;
+      out.items = sanitizeToolSchema(itemSchema, depth + 1, activeDefs);
     } else if (k === 'enum' && Array.isArray(v)) {
       if (v.length > 0) out.enum = v;
     } else {
@@ -258,7 +262,8 @@ function extractTextToolCalls(text, reverseMap = null) {
     });
   }
   if (!parsedCalls.length) {
-    for (const m of text.matchAll(/```(?:json)?\s*(\{[\s\S]*?"name"\s*:[\s\S]*?\})\s*```/gi)) {
+    const withoutThink = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
+    for (const m of withoutThink.matchAll(/```(?:json)?\s*(\{[\s\S]*?"name"\s*:[\s\S]*?\})\s*```/gi)) {
       try { pushObj(JSON.parse(m[1])); } catch {}
     }
   }
@@ -378,8 +383,24 @@ function flattenContentToText(content) {
   try { return JSON.stringify(content); } catch { return String(content); }
 }
 
+function normalizeToolId(rawId, idRemap, usedIds) {
+  const base = typeof rawId === 'string' && rawId ? rawId : `call_${usedIds.size}_${Math.random().toString(36).slice(2, 6)}`;
+  if (idRemap.has(base)) return idRemap.get(base);
+  let safe = base.length > 40 ? `call_${base.slice(-28)}` : base;
+  let n = 2;
+  while (usedIds.has(safe)) {
+    safe = `${safe.slice(0, 34)}_${n++}`;
+  }
+  usedIds.add(safe);
+  idRemap.set(base, safe);
+  return safe;
+}
+
 function sanitizeMessagesForOpenAI(rawMessages, forwardMap = null) {
   const repaired = [];
+  const systemTexts = [];
+  const idRemap = new Map();
+  const usedIds = new Set();
   let pendingToolIds = [];
 
   const flushPendingToolCalls = () => {
@@ -395,16 +416,26 @@ function sanitizeMessagesForOpenAI(rawMessages, forwardMap = null) {
 
   for (const m of rawMessages || []) {
     if (!m || typeof m !== 'object') continue;
-    const role = m.role === 'developer' ? 'system' : m.role;
+    const rawRole = String(m.role || 'user').toLowerCase();
+    const role = rawRole === 'developer'
+      ? 'system'
+      : (rawRole === 'model' ? 'assistant' : (rawRole === 'function' ? 'tool' : rawRole));
+
+    if (role === 'system') {
+      const sysTxt = flattenContentToText(m.content).trim();
+      if (sysTxt) systemTexts.push(sysTxt);
+      continue;
+    }
 
     if (role === 'tool') {
-      const tcId = m.tool_call_id ? String(m.tool_call_id) : '';
+      const rawTcId = m.tool_call_id ? String(m.tool_call_id) : '';
+      const tcId = (rawTcId && idRemap.get(rawTcId)) || rawTcId;
       if (!tcId || !pendingToolIds.includes(tcId)) {
         continue;
       }
       pendingToolIds = pendingToolIds.filter(id => id !== tcId);
       const textContent = flattenContentToText(m.content);
-      const cleanToolMsg = { role: 'tool', tool_call_id: tcId, content: textContent || '' };
+      const cleanToolMsg = { role: 'tool', tool_call_id: tcId, content: textContent || '[ok]' };
       if (m.name) {
         const rawN = String(m.name);
         cleanToolMsg.name = forwardMap?.get(rawN) || rawN.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
@@ -419,24 +450,36 @@ function sanitizeMessagesForOpenAI(rawMessages, forwardMap = null) {
 
     let content = m.content;
     if (Array.isArray(content)) {
-      const hasNonTextMedia = content.some(p => p && typeof p === 'object' && p.type !== 'text' && p.type !== 'reasoning');
-      if (hasNonTextMedia) {
-        content = content
-          .filter(p => p && typeof p === 'object' && p.type !== 'reasoning')
-          .map(part => {
+      const mediaParts = [];
+      for (const part of content) {
+        if (typeof part === 'string') {
+          if (part) mediaParts.push({ type: 'text', text: part });
+        } else if (part && typeof part === 'object' && part.type !== 'reasoning' && part.type !== 'thinking') {
+          if (part.type === 'image_url') {
+            const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+            if (url) mediaParts.push({ type: 'image_url', image_url: { url } });
+          } else if (part.type === 'image' && part.source) {
+            const url = part.source.type === 'base64'
+              ? `data:${part.source.media_type || 'image/png'};base64,${part.source.data}`
+              : part.source.url;
+            if (url) mediaParts.push({ type: 'image_url', image_url: { url } });
+          } else if (part.type === 'text' && part.text !== undefined) {
+            mediaParts.push({ type: 'text', text: String(part.text) });
+          } else {
             const { cache_control, ...rest } = part;
-            return rest;
-          });
-      } else {
-        content = flattenContentToText(content);
+            mediaParts.push(rest);
+          }
+        }
       }
+      const hasImages = mediaParts.some(p => p.type !== 'text');
+      content = hasImages ? mediaParts : mediaParts.map(p => p.text || '').join('\n');
     }
 
     if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
       const cleanCalls = m.tool_calls
         .map((tc, idx) => {
           if (!tc || typeof tc !== 'object') return null;
-          const id = typeof tc.id === 'string' && tc.id ? tc.id : `call_${repaired.length}_${idx}`;
+          const id = normalizeToolId(tc.id || `call_${repaired.length}_${idx}`, idRemap, usedIds);
           const origName = String(tc.function?.name || tc.name || 'tool');
           const name = forwardMap?.get(origName) || origName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
           const rawArgs = tc.function?.arguments !== undefined ? tc.function.arguments : tc.arguments;
@@ -462,16 +505,19 @@ function sanitizeMessagesForOpenAI(rawMessages, forwardMap = null) {
       }
     }
 
-    const cleaned = {
-      role,
-      content: content === undefined || content === null ? '' : content
-    };
+    const normalizedContent = Array.isArray(content)
+      ? content
+      : (content === undefined || content === null || content === '' ? ' ' : String(content));
+    const cleaned = { role, content: normalizedContent };
     if (m.name) cleaned.name = String(m.name);
     repaired.push(cleaned);
   }
 
   if (pendingToolIds.length) {
     flushPendingToolCalls();
+  }
+  if (systemTexts.length) {
+    repaired.unshift({ role: 'system', content: systemTexts.join('\n\n') });
   }
   return repaired;
 }
@@ -495,9 +541,19 @@ export function sanitizeOpenAIPayload(payload, model, providerMeta, toolCtx = nu
     out.max_tokens = payload.max_completion_tokens;
   }
   if (!payload._stripOptional) {
-    if (payload.temperature !== undefined) out.temperature = payload.temperature;
-    if (payload.top_p !== undefined) out.top_p = payload.top_p;
-    if (payload.stop !== undefined) out.stop = payload.stop;
+    if (payload.temperature !== undefined && Number.isFinite(Number(payload.temperature))) {
+      const maxTemp = providerMeta.baseUrl?.includes('mistral') ? 1 : 2;
+      out.temperature = Math.min(maxTemp, Math.max(0, Number(payload.temperature)));
+    }
+    if (payload.top_p !== undefined && Number.isFinite(Number(payload.top_p))) {
+      out.top_p = Math.min(1, Math.max(0.01, Number(payload.top_p)));
+    }
+    if (Array.isArray(payload.stop)) {
+      const cleanStop = payload.stop.filter(Boolean).slice(0, 4);
+      if (cleanStop.length) out.stop = cleanStop;
+    } else if (typeof payload.stop === 'string' && payload.stop) {
+      out.stop = payload.stop;
+    }
     if (payload.response_format !== undefined) out.response_format = payload.response_format;
     if (payload.reasoning_effort !== undefined) {
       out.reasoning_effort = payload.reasoning_effort;
@@ -664,7 +720,8 @@ function geminiToOpenAIResponse(gem, model, reverseMap = null) {
   };
 }
 
-async function readWithKeepalive(reader, readState, encoder, controller) {
+async function readWithKeepalive(reader, readState, encoder, controller, idleLimitMs = 90000) {
+  let silentMs = 0;
   while (true) {
     if (!readState.pending) readState.pending = reader.read();
     let hbTimer;
@@ -674,6 +731,11 @@ async function readWithKeepalive(reader, readState, encoder, controller) {
       hb
     ]);
     if (next?.heartbeat) {
+      silentMs += 6000;
+      if (silentMs >= idleLimitMs) {
+        try { await reader.cancel(); } catch {}
+        throw new Error(`Upstream stream idle timeout after ${Math.round(silentMs / 1000)}s`);
+      }
       controller.enqueue(encoder.encode(': keepalive\n\n'));
       continue;
     }
@@ -796,7 +858,7 @@ function normalizeSSEFinishReason(reason) {
   return 'stop';
 }
 
-function normalizeSSEToolCall(tc, fallbackIndex, reverseMap = null) {
+function normalizeSSEToolCall(tc, fallbackIndex, reverseMap = null, state = null) {
   if (!tc || typeof tc !== 'object') return null;
   const index = Number.isInteger(tc.index) && tc.index >= 0
     ? tc.index
@@ -805,7 +867,9 @@ function normalizeSSEToolCall(tc, fallbackIndex, reverseMap = null) {
   const rawName = typeof fnObj.name === 'string'
     ? fnObj.name
     : (typeof tc.name === 'string' ? tc.name : undefined);
-  const name = rawName && reverseMap?.has(rawName) ? reverseMap.get(rawName) : rawName;
+  const name = rawName
+    ? (resolveAllowedToolName(rawName, state?.reverseMap || reverseMap, state?.allowedNames, state?.normalizedLookup) || reverseMap?.get(rawName) || rawName)
+    : undefined;
   const rawArgs = fnObj.arguments !== undefined ? fnObj.arguments : tc.arguments;
   let args;
   if (typeof rawArgs === 'string') args = rawArgs;
@@ -821,8 +885,12 @@ function normalizeSSEToolCall(tc, fallbackIndex, reverseMap = null) {
   };
   if (typeof tc.id === 'string' && tc.id.length > 0) {
     out.id = tc.id;
+    state?.toolIdsByIndex?.set(index, out.id);
+  } else if (state?.toolIdsByIndex?.has(index)) {
+    out.id = state.toolIdsByIndex.get(index);
   } else if (name && index >= 0) {
     out.id = `call_${Math.random().toString(36).slice(2, 10)}_${index}`;
+    state?.toolIdsByIndex?.set(index, out.id);
   }
   if (out.id || tc.type === 'function' || name) {
     out.type = 'function';
@@ -950,14 +1018,14 @@ function normalizeOpenAISSEChunk(obj, state) {
     }
     if (Array.isArray(rawDelta.tool_calls) && rawDelta.tool_calls.length > 0) {
       const normalizedCalls = rawDelta.tool_calls
-        .map((tc, idx) => normalizeSSEToolCall(tc, idx, state.reverseMap))
+        .map((tc, idx) => normalizeSSEToolCall(tc, idx, state.reverseMap, state))
         .filter(Boolean);
       if (normalizedCalls.length > 0) {
         cleanDelta.tool_calls = normalizedCalls;
         state.sawToolCall = true;
       }
     } else if (rawDelta.function_call && typeof rawDelta.function_call === 'object') {
-      const converted = normalizeSSEToolCall({ index: 0, type: 'function', function: rawDelta.function_call }, 0, state.reverseMap);
+      const converted = normalizeSSEToolCall({ index: 0, type: 'function', function: rawDelta.function_call }, 0, state.reverseMap, state);
       if (converted) {
         cleanDelta.tool_calls = [converted];
         state.sawToolCall = true;
@@ -1068,6 +1136,9 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
     toolIndex: 0,
     hasTools: Boolean(opts.hasTools),
     reverseMap: opts.reverseMap || null,
+    allowedNames: opts.allowedNames || null,
+    normalizedLookup: opts.normalizedLookup || null,
+    toolIdsByIndex: new Map(),
     xmlBuffer: ''
   };
   let buffer = '';
@@ -1150,7 +1221,15 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
           }
         }
       }
-      hasValidChunk = true;
+      const isSubstantive = (normalized.choices || []).some(ch => {
+        const d = ch.delta || {};
+        return (typeof d.content === 'string' && d.content.length > 0)
+          || (typeof d.reasoning === 'string' && d.reasoning.length > 0)
+          || (typeof d.reasoning_content === 'string' && d.reasoning_content.length > 0)
+          || (Array.isArray(d.tool_calls) && d.tool_calls.length > 0)
+          || ch.finish_reason !== null;
+      });
+      if (isSubstantive) hasValidChunk = true;
       emitFn(`data: ${JSON.stringify(normalized)}\n\n`);
     }
   };
@@ -1222,6 +1301,25 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
         }
         controller.close();
       } catch (err) {
+        if (!state.finished) {
+          const errChunk = {
+            id: state.id,
+            object: 'chat.completion.chunk',
+            created: state.created,
+            model: state.model,
+            choices: [{
+              index: 0,
+              delta: { role: 'assistant', content: `\n\n[Gateway Stream Interrupted: ${String(err?.message || 'Upstream connection reset').slice(0, 180)}]` },
+              finish_reason: 'stop'
+            }]
+          };
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(errChunk)}\n\n`));
+            if (!doneEmitted) controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            controller.close();
+            return;
+          } catch {}
+        }
         controller.error(err);
       }
     },

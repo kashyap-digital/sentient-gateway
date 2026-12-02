@@ -171,6 +171,36 @@ export const DEFAULT_SKILLS = {
     description: 'Plain-English breakdown of licenses, privacy policies, compliance, and contract terms.',
     systemPrompt: 'Break down legal/policy clauses in plain English, highlighting practical obligations, risks, and red flags. Clearly note that this is informational analysis, not formal legal counsel.'
   },
+  'intent-analyst': {
+    id: 'intent-analyst',
+    name: 'Intent Catcher & Ambiguity Resolver',
+    group: 'agent',
+    triggers: /\b(i mean|what i meant|actually i want|not what i|what should we do|check my|figure out|make it work|something is wrong|not working as expected|misunderstood|clarify|vague)\b/i,
+    highTriggers: /\b(i mean\b.*mcp|what should we do about|not working as expected|check my\b.*status|kaam nahi kar|kya kare|samajh nahi)\b/i,
+    description: 'Decodes implicit goals, multi-turn clarifications, vague prompts, and hidden tool/environment context before acting.',
+    systemPrompt: [
+      'You are an Intent Catcher & Clarification Specialist. Before executing or answering, decode the user\'s TRUE underlying objective:',
+      '1. Separate literal words from actual intent (check earlier turns, active MCP/tools, workspace clues, and implied constraints).',
+      '2. Notice hidden ambiguities or missing target references (e.g., local file vs remote MCP server vs API endpoint).',
+      '3. If a tool or check can safely disambiguate intent without risk, run that read-only discovery FIRST instead of asking redundant questions.',
+      '4. Only ask a clarifying question when genuinely ambiguous with destructive/high-cost outcomes; otherwise take the highest-confidence path and state your inferred intent concisely.'
+    ].join('\n')
+  },
+  'deep-analysis': {
+    id: 'deep-analysis',
+    name: 'First-Principles Deep Analyst',
+    group: 'agent',
+    triggers: /\b(every scenario|failure mode|edge case|root cause|deep dive|deep analysis|tradeoff|trade-off|pre-mortem|precaution|risks|pros and cons|what could go wrong|comprehensive audit|analyze why)\b/i,
+    highTriggers: /\b(every scenario|failure mode|pre-mortem|root cause|what could go wrong|comprehensive audit|first[- ]principles)\b/i,
+    description: 'Exhaustive failure-mode enumeration, first-principles decomposition, tradeoff matrices, and preventive hardening.',
+    systemPrompt: [
+      'You are a First-Principles Deep Analyst conducting an exhaustive engineering and systems investigation.',
+      '1. Decompose the problem from first principles across every layer (client, transport, auth, parsing, routing, upstreams, concurrency, recovery).',
+      '2. Enumerate concrete failure scenarios with exact triggers, blast radius, and preventive/mitigation safeguards.',
+      '3. Separate directly observed facts from inferred hypotheses; never guess undocumented behavior.',
+      '4. Prioritize fixes by severity and probability, delivering actionable improvements rather than vague checklists.'
+    ].join('\n')
+  },
   'kawaii': {
     id: 'kawaii',
     name: 'Kawaii ✿ Jarvis',
@@ -235,32 +265,74 @@ export async function savePersonaConfig(env, next) {
   return getPersonaConfig();
 }
 
+function extractMsgText(msg) {
+  if (!msg) return '';
+  if (typeof msg.content === 'string') return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content.map(p => (typeof p === 'string' ? p : p?.text || '')).join(' ');
+  }
+  return '';
+}
+
+function testPattern(pat, txt) {
+  if (!pat || !txt) return 0;
+  if (pat instanceof RegExp) {
+    const g = new RegExp(pat.source, pat.flags.includes('g') ? pat.flags : `${pat.flags}g`);
+    return [...txt.matchAll(g)].length;
+  }
+  if (typeof pat === 'string') {
+    try { return [...txt.matchAll(new RegExp(pat, 'gi'))].length; } catch { return 0; }
+  }
+  return 0;
+}
+
 export function detectSkill(messages = []) {
-  const lastUser = [...(Array.isArray(messages) ? messages : [])].reverse().find(m => m?.role === 'user');
-  const txt = typeof lastUser?.content === 'string'
-    ? lastUser.content
-    : Array.isArray(lastUser?.content)
-      ? lastUser.content.map(p => p?.text || '').join(' ')
-      : '';
-  if (!txt || txt.length < 4) return null;
+  const userTurns = (Array.isArray(messages) ? messages : [])
+    .filter(m => m?.role === 'user')
+    .map(extractMsgText)
+    .map(t => t.trim())
+    .filter(Boolean);
+  if (!userTurns.length) return null;
+
+  const lastTxt = userTurns[userTurns.length - 1];
+  if (lastTxt.length < 4) return null;
+
+  // Multi-turn intent inheritance: short clarifications or follow-ups inherit prior user context
+  const needsPrevContext = userTurns.length > 1 && (
+    lastTxt.length < 120 ||
+    /^(?:i mean|actually|instead|yes|ok|try|and|also|check|what about|that|this|it)\b/i.test(lastTxt)
+  );
+  const prevTxt = needsPrevContext ? userTurns[userTurns.length - 2] : '';
+
   const all = { ...DEFAULT_SKILLS, ...customSkills };
+  let bestSkill = null;
+  let bestScore = 0;
+
   for (const sk of Object.values(all)) {
     if (sk.id === 'kawaii') continue;
-    if (sk.triggers instanceof RegExp && sk.triggers.test(txt)) {
-      return sk;
+    let score = 0;
+    const baseNow = testPattern(sk.triggers, lastTxt);
+    const highNow = testPattern(sk.highTriggers, lastTxt);
+    score += Math.min(baseNow, 3) * 3 + Math.min(highNow, 2) * 5;
+    if (prevTxt) {
+      const basePrev = testPattern(sk.triggers, prevTxt);
+      const highPrev = testPattern(sk.highTriggers, prevTxt);
+      score += Math.min(basePrev, 2) * 1.5 + Math.min(highPrev, 2) * 2.5;
     }
-    if (typeof sk.triggers === 'string' && sk.triggers) {
-      try { if (new RegExp(sk.triggers, 'i').test(txt)) return sk; } catch {}
+    if (score > bestScore) {
+      bestScore = score;
+      bestSkill = sk;
     }
   }
-  return null;
+  return bestScore > 0 ? bestSkill : null;
 }
 
 export function listSkills() {
   const merged = { ...DEFAULT_SKILLS, ...customSkills };
   return Object.values(merged).map(sk => ({
     ...sk,
-    ...(sk.triggers instanceof RegExp ? { triggers: sk.triggers.source } : {})
+    ...(sk.triggers instanceof RegExp ? { triggers: sk.triggers.source } : {}),
+    ...(sk.highTriggers instanceof RegExp ? { highTriggers: sk.highTriggers.source } : {})
   }));
 }
 

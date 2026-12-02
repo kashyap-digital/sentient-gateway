@@ -135,19 +135,21 @@ export function classifyAutoTask(payload, intent) {
   }
 
   const msgs = Array.isArray(payload?.messages) ? payload.messages : [];
-  const lastUser = [...msgs].reverse().find(m => m.role === 'user');
-  const lastText = typeof lastUser?.content === 'string'
-    ? lastUser.content
-    : Array.isArray(lastUser?.content)
-      ? lastUser.content.map(p => p?.text || '').join('\n')
-      : '';
+  const userMsgs = msgs.filter(m => m.role === 'user').map(m => (typeof m?.content === 'string'
+    ? m.content
+    : Array.isArray(m?.content)
+      ? m.content.map(p => p?.text || '').join('\n')
+      : '')).filter(Boolean);
+  const lastText = userMsgs[userMsgs.length - 1] || '';
+  const prevText = (lastText.trim().length < 70 && userMsgs.length > 1) ? userMsgs[userMsgs.length - 2] : '';
+  const combinedText = prevText ? `${prevText}\n${lastText}` : lastText;
   const trimmed = lastText.trim();
-  const lower = trimmed.toLowerCase();
+  const lower = combinedText.toLowerCase();
 
   // Check for coding signals in prompt or active tool results
-  const hasCodeFence = /```/.test(lastText);
-  const hasCodeFiles = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cpp|c|h|cs|rb|php|sql|css|scss|html|sh|yaml|yml|toml)\b/i.test(lastText);
-  const hasCodeKeywords = /\b(code|coding|function|class|method|bug|debug|fix|error|exception|traceback|stack\s*trace|refactor|implement|typescript|javascript|python|golang|rust|react|node|sql|regex|api|endpoint|compile|build|git|unit\s*test|test\s*case|patch|diff|syntax|worker|script)\b/i.test(lastText);
+  const hasCodeFence = /```/.test(combinedText);
+  const hasCodeFiles = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cpp|c|h|cs|rb|php|sql|css|scss|html|sh|yaml|yml|toml)\b/i.test(combinedText);
+  const hasCodeKeywords = /\b(code|coding|function|class|method|bug|debug|fix|error|exception|traceback|stack\s*trace|refactor|implement|typescript|javascript|python|golang|rust|react|node|sql|regex|api|endpoint|compile|build|git|unit\s*test|test\s*case|patch|diff|syntax|worker|script)\b/i.test(combinedText);
   const toolNames = Array.isArray(payload?.tools) ? payload.tools.map(t => t.function?.name || t.name || '').join(' ') : '';
   const hasCodingTools = /\b(edit_file|write_file|apply_patch|bash|run_command|execute_command|compile|test)\b/i.test(toolNames)
     && /\b(file|code|edit|write|patch|fix|implement|refactor|run|test|error)\b/i.test(lower);
@@ -158,14 +160,14 @@ export function classifyAutoTask(payload, intent) {
 
   // Check for fast text transformations or short greetings (no tools or tiny prompt)
   const isShortGreeting = trimmed.length > 0 && trimmed.length <= 40
-    && /^(hi|hello|hey|yo|sup|ok|okay|thanks|thank you|good morning|good evening|test|ready|ping)[!?. ]*$/i.test(trimmed);
+    && /^(hi|hello|hey|yo|sup|ok|okay|thanks|thank you|good morning|good evening|test|ready|ping|namaste)[!?. ]*$/i.test(trimmed);
   const isFastTextTask = /\b(summarize|summary|tl;dr|tldr|translate|translation|rewrite|paraphrase|proofread|grammar|spellcheck|bullet\s*points|classify|extract\s+keywords)\b/i.test(lower);
   if (isShortGreeting || (isFastTextTask && !intent?.hasTools && (intent?.estimatedTokens || 0) < 4000)) {
     return { group: 'text', reason: isShortGreeting ? 'short_greeting' : 'fast_text' };
   }
 
-  // Check for agentic / planning / MCP / structured reasoning tasks
-  const hasAgentKeywords = /\b(plan|architect|architecture|strategy|research|analyze|compare|investigate|workflow|step[- ]by[- ]step|mcp|status|noveland|novel|check\s+my)\b/i.test(lower);
+  // Check for agentic / planning / MCP / deep failure & intent analysis / structured reasoning tasks
+  const hasAgentKeywords = /\b(plan|architect|architecture|strategy|research|analyze|analysis|compare|investigate|workflow|step[- ]by[- ]step|mcp|status|noveland|novel|check\s+my|every scenario|failure|root cause|i mean|kyu|kaise|samjhao|tradeoff|pre-mortem)\b/i.test(lower);
   if (intent?.hasTools || payload?.response_format || hasAgentKeywords || (intent?.estimatedTokens || 0) > 12000) {
     return { group: 'agent', reason: intent?.hasTools ? 'agent_tools' : 'reasoning_plan' };
   }
@@ -306,9 +308,12 @@ export async function routeChatCompletion({
   const autoDecision = isAuto ? classifyAutoTask(safePayload, preIntent) : null;
   const effectiveForcedGroup = autoDecision ? autoDecision.group : (forcedGroup === 'auto' ? null : forcedGroup);
   const preGroup = effectiveForcedGroup || (GROUPS[safePayload?.model] ? safePayload.model : MODEL_ALIASES[safePayload?.model] || 'assistant');
-  const intent = { ...preIntent, group: preGroup };
+  let intent = { ...preIntent, group: preGroup };
   const saverRes = applyQuotaSaver(safePayload, preGroup, intent, GROUPS[preGroup]?.defaultMaxTokens || 4096);
   const savedPayload = saverRes.payload;
+  if (saverRes.compacted) {
+    intent = analyzeRequestIntent(savedPayload, preGroup);
+  }
 
   const { group, candidates } = resolveCandidates(savedPayload.model, effectiveForcedGroup, intent, savedPayload);
 
@@ -401,13 +406,19 @@ export async function routeChatCompletion({
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), candTimeout);
       const startedAt = Date.now();
+      const candMaxCtx = getModelMaxContext(cand.provider, cand.model);
+      const maxSafeOut = Math.max(512, candMaxCtx - Math.min(intent.estimatedTokens + 256, Math.floor(candMaxCtx * 0.75)));
+      const reqMaxTok = Number(workingPayload.max_tokens || workingPayload.max_completion_tokens || 0);
+      const perCandPayload = (reqMaxTok > maxSafeOut)
+        ? { ...workingPayload, max_tokens: maxSafeOut }
+        : workingPayload;
       try {
         let res = await callChatProvider({
           env,
           provider: cand.provider,
           model: cand.model,
           key: slot.key,
-          payload: workingPayload,
+          payload: perCandPayload,
           signal: controller.signal
         });
         clearTimeout(timer);
@@ -460,18 +471,21 @@ export async function routeChatCompletion({
           }
         }
 
-        // Defensive: reasoning-only responses (empty content, finish_reason=length) happen when a
-        // small max_tokens budget is fully consumed by reasoning tokens. Retry once with a larger
-        // budget so clients never receive an empty reply.
+        // Defensive: recover from length-truncated replies (either reasoning-only empty replies
+        // OR truncated short content/tool_calls) before failing over so clients never crash on truncation.
         if (res.ok && !res.stream && !workingPayload._tokenRetry) {
           const flowMsg = res.json?.choices?.[0]?.message || {};
           const flowFinish = res.json?.choices?.[0]?.finish_reason;
           const hasReasoning = typeof flowMsg.reasoning === 'string' && flowMsg.reasoning.length > 0;
-          const hasContent = typeof flowMsg.content === 'string' && flowMsg.content.trim().length > 0;
+          const contentLen = typeof flowMsg.content === 'string' ? flowMsg.content.trim().length : 0;
           const hasToolCalls = Array.isArray(flowMsg.tool_calls) && flowMsg.tool_calls.length > 0;
-          if (!hasContent && !hasToolCalls && hasReasoning && flowFinish === 'length') {
-            const bumped = Math.min(Math.max(Number(workingPayload.max_tokens || 0) * 4, 1024), 8192);
-            attempts.push({ provider: cand.provider, model: cand.model, recovery: 'reasoning_only_retry', from: workingPayload.max_tokens, to: bumped });
+          const needsLenRecovery = flowFinish === 'length' && (
+            (hasReasoning && contentLen === 0 && !hasToolCalls) ||
+            (!hasToolCalls && contentLen < 24)
+          );
+          if (needsLenRecovery) {
+            const bumped = Math.min(Math.max(Number(perCandPayload.max_tokens || 0) * 4, 2048), 8192);
+            attempts.push({ provider: cand.provider, model: cand.model, recovery: 'length_truncation_retry', from: perCandPayload.max_tokens, to: bumped });
             workingPayload = { ...workingPayload, max_tokens: bumped, _tokenRetry: true };
             const retryCtrl2 = new AbortController();
             const retryTimer2 = setTimeout(() => retryCtrl2.abort(), candTimeout);

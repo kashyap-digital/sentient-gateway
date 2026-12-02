@@ -34,7 +34,14 @@ import {
   createVirtualToken,
   revokeVirtualToken
 } from './state.js';
-import { anthropicToOpenAI, openAIToAnthropicResponse, openAIStreamToAnthropicStream } from './anthropic.js';
+import {
+  anthropicToOpenAI,
+  openAIToAnthropicResponse,
+  openAIStreamToAnthropicStream,
+  responsesToOpenAI,
+  openAIToResponsesResponse,
+  openAIStreamToResponsesStream
+} from './anthropic.js';
 import {
   routeChatCompletion,
   routeParallelRace,
@@ -93,7 +100,7 @@ import { runGatewayAgentLoop } from './agent.js';
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, x-session-id, x-opencode-session, x-no-redact, x-gateway-skill, x-gateway-persona, x-gateway-race'
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, openai-beta, x-session-id, x-opencode-session, x-no-redact, x-gateway-skill, x-gateway-persona, x-gateway-race, x-request-id, x-title, http-referer, cache-control, pragma, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout'
 };
 
 function fnv1a(str) {
@@ -142,9 +149,10 @@ function computeSemanticCacheKey(payload, group) {
   const temp = payload?.temperature ?? 0.7;
   // Only cache deterministic requests (temperature <= 0.3)
   if (temp > 0.3) return null;
+  const rf = payload?.response_format ? JSON.stringify(payload.response_format) : '';
   // Hash the normalized content
   let hash = 0;
-  const str = `${model}|${normalizedMsgs}`;
+  const str = `${model}|${rf}|${normalizedMsgs}`;
   for (let i = 0; i < str.length; i++) {
     hash = ((hash << 5) - hash) + str.charCodeAt(i);
     hash |= 0;
@@ -216,7 +224,14 @@ async function authenticateRequest(request, env) {
   const auth = request.headers.get('authorization') || '';
   const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
   const xApiKey = (request.headers.get('x-api-key') || '').trim();
-  const token = bearer || xApiKey;
+  let queryKey = '';
+  if (!bearer && !xApiKey) {
+    try {
+      const u = new URL(request.url);
+      queryKey = (u.searchParams.get('api_key') || u.searchParams.get('key') || '').trim();
+    } catch {}
+  }
+  const token = (bearer || xApiKey || queryKey).replace(/^["']|["']$/g, '');
   return await verifyClientToken(token, env);
 }
 
@@ -439,8 +454,11 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     return jsonResponse({ error: { message: 'Invalid JSON request body' } }, 400);
   }
 
+  if ((!Array.isArray(rawBody?.messages) || !rawBody.messages.length) && rawBody?.prompt) {
+    rawBody = { ...rawBody, messages: [{ role: 'user', content: String(rawBody.prompt) }] };
+  }
   if (!Array.isArray(rawBody?.messages) || !rawBody.messages.length) {
-    return jsonResponse({ error: { message: 'messages array is required' } }, 400);
+    return jsonResponse({ error: { message: 'messages array (or prompt) is required', type: 'invalid_request_error', param: 'messages', code: 'missing_messages' } }, 400);
   }
 
   const skilled = applySkillToPayload(request, rawBody, forcedGroup);
@@ -450,7 +468,7 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
   const sessionKey = computeSessionKey(request, body, forcedGroup);
   const canCache = body.temperature === 0 && !body.stream && (!body.tools || !body.tools.length) && !body.no_cache;
   const cacheKeyUrl = canCache
-    ? `https://ai-gateway.internal/resp-cache/v1/${fnv1a(JSON.stringify({ g: forcedGroup || body.model || 'assistant', m: body.messages, max: body.max_tokens || 0 }))}`
+    ? `https://ai-gateway.internal/resp-cache/v2/${fnv1a(JSON.stringify({ g: forcedGroup || body.model || 'auto', model: body.model || '', rf: body.response_format || null, m: body.messages, max: body.max_tokens || 0 }))}`
     : null;
 
   // PHASE 5 (Option B): Exact cache check
@@ -504,6 +522,8 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
       error: {
         message: result.error,
         type: 'gateway_upstream_unavailable',
+        param: null,
+        code: 'upstream_unavailable',
         group: result.group,
         attempts: result.attempts
       }
@@ -574,14 +594,15 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
   }
 
   const requestedModel = body?.model || forcedGroup || 'coding';
+  const hasExplicitProvider = typeof requestedModel === 'string' && (requestedModel.includes(':') || requestedModel.endsWith(':free'));
   const resolvedGroup = forcedGroup === 'auto'
     ? 'auto'
-    : (forcedGroup || (GROUPS[requestedModel] ? requestedModel : MODEL_ALIASES[requestedModel] || 'coding'));
+    : (forcedGroup || (hasExplicitProvider ? null : (GROUPS[requestedModel] ? requestedModel : MODEL_ALIASES[requestedModel] || 'coding')));
   const rawOpenAI = anthropicToOpenAI(body, requestedModel);
   const skilled = applySkillToPayload(request, rawOpenAI, resolvedGroup === 'auto' ? null : resolvedGroup);
   const openaiPayload = skilled.body;
   const finalGroup = skilled.forcedGroup || (resolvedGroup === 'auto' ? 'auto' : resolvedGroup);
-  const sessionKey = computeSessionKey(request, body, finalGroup);
+  const sessionKey = computeSessionKey(request, body, finalGroup || requestedModel);
 
   const result = await routeChatCompletion({ env, ctx, payload: openaiPayload, forcedGroup: finalGroup, sessionKey });
   if (!result.ok) {
@@ -629,6 +650,61 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
   }
 
   return jsonResponse(openAIToAnthropicResponse(result.json, requestedModel), 200, metaHeaders);
+}
+
+async function handleAnthropicCountTokens(request) {
+  let body;
+  try { body = await request.json(); } catch {
+    return jsonResponse({ type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON' } }, 400);
+  }
+  const approx = Math.max(1, Math.ceil(JSON.stringify({ s: body?.system || '', m: body?.messages || [], t: body?.tools || [] }).length / 3.8));
+  return jsonResponse({ input_tokens: approx }, 200);
+}
+
+async function handleResponses(request, env, ctx) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: { message: 'Invalid JSON request body', type: 'invalid_request_error', param: null, code: 'invalid_json' } }, 400);
+  }
+  const rawOpenAI = responsesToOpenAI(body, body?.model || 'auto');
+  const skilled = applySkillToPayload(request, rawOpenAI, null);
+  const openaiPayload = skilled.body;
+  const finalGroup = skilled.forcedGroup || null;
+  const sessionKey = computeSessionKey(request, openaiPayload, finalGroup || openaiPayload.model);
+  const noRedact = request.headers.get('x-no-redact') === 'true';
+
+  const result = await routeChatCompletion({ env, ctx, payload: openaiPayload, forcedGroup: finalGroup, sessionKey, noRedact });
+  if (!result.ok) {
+    recordTelemetry(env, ctx, { group: result.group, ok: false });
+    return jsonResponse({
+      error: { message: result.error, type: 'gateway_upstream_unavailable', param: null, code: 'upstream_unavailable', attempts: result.attempts }
+    }, result.status || 503);
+  }
+  recordTelemetry(env, ctx, { group: result.group, ok: true, cacheHit: false, latencyMs: result.latencyMs, usage: result.json?.usage });
+  const metaHeaders = {
+    'X-Gateway-Group': result.group,
+    'X-Gateway-Provider': result.provider,
+    'X-Gateway-Model': result.model,
+    'X-Gateway-Latency-Ms': String(result.latencyMs),
+    'X-Gateway-Auto-Mode': result.autoMode ? 'ON' : 'OFF',
+    ...(result.autoTask ? { 'X-Gateway-Auto-Task': result.autoTask, 'X-Gateway-Auto-Reason': result.autoReason || '' } : {}),
+    'X-Gateway-Skill': skilled.activeSkill || 'none',
+    'X-Gateway-Persona': skilled.activePersona || 'off',
+    ...CORS_HEADERS
+  };
+  if (result.stream) {
+    return new Response(openAIStreamToResponsesStream(result.body, body?.model || 'auto'), {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        ...metaHeaders
+      }
+    });
+  }
+  return jsonResponse(openAIToResponsesResponse(result.json, body?.model || 'auto'), 200, metaHeaders);
 }
 
 async function handleImages(request, env, ctx) {
@@ -860,7 +936,14 @@ async function handleVisionOCR(request, env, ctx) {
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      const reqHeaders = request.headers.get('access-control-request-headers');
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...CORS_HEADERS,
+          ...(reqHeaders ? { 'Access-Control-Allow-Headers': reqHeaders } : {})
+        }
+      });
     }
 
     await hydrateCatalogFromCache();
@@ -953,6 +1036,15 @@ export default {
 
     if (request.method === 'GET' && path === '/v1/models') {
       return jsonResponse(buildModelsList());
+    }
+
+    if (request.method === 'GET' && path.startsWith('/v1/models/')) {
+      const reqId = decodeURIComponent(path.slice('/v1/models/'.length));
+      const found = buildModelsList().data.find(m => m.id === reqId);
+      if (!found) {
+        return jsonResponse({ error: { message: `Model not found: ${reqId}`, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }, 404);
+      }
+      return jsonResponse(found);
     }
 
     if (request.method === 'GET' && path === '/v1/status') {
@@ -1351,6 +1443,14 @@ export default {
 
     if (request.method === 'POST' && (path === '/v1/messages' || path === '/messages')) {
       return handleAnthropicMessages(request, env, ctx, null);
+    }
+
+    if (request.method === 'POST' && (path === '/v1/messages/count_tokens' || path === '/messages/count_tokens')) {
+      return handleAnthropicCountTokens(request);
+    }
+
+    if (request.method === 'POST' && (path === '/v1/responses' || path === '/responses')) {
+      return handleResponses(request, env, ctx);
     }
 
     if (request.method === 'POST' && (path === '/v1/images/generations' || path === '/v1/pics')) {

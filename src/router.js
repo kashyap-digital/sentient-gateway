@@ -334,7 +334,27 @@ export async function routeChatCompletion({
 
   let workingPayload = savedPayload;
   let minContextNeeded = 0;
-  const effectiveTimeout = savedPayload.stream ? Math.min(timeoutMs, 10000) : timeoutMs;
+
+  // Streaming requests only need time-to-first-byte before the pipe takes over,
+  // but that budget must scale with payload size: uploading a 500 KB agent
+  // transcript plus provider queue time legitimately takes tens of seconds.
+  // The old flat 10 s cap aborted healthy providers on big requests, which
+  // cooled their key slots down and pushed the gateway onto slow fallback
+  // providers that never produced an answer inside the client's watchdog.
+  const isStreamRequest = Boolean(savedPayload.stream);
+  const estTokens = intent?.estimatedTokens || 0;
+  const numEnv = (name, fallback) => {
+    const v = Number(env?.[name]);
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+  };
+  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', 25000);
+  const streamTtfbPer10k = numEnv('STREAM_TTFB_MS_PER_10K_TOKENS', 2000);
+  const streamTtfbMax = numEnv('STREAM_TTFB_MAX_MS', 60000);
+  const streamTtfbBudget = Math.min(
+    timeoutMs * 2,
+    Math.min(streamTtfbBase + Math.ceil(estTokens / 10000) * streamTtfbPer10k, streamTtfbMax)
+  );
+  const effectiveTimeout = isStreamRequest ? streamTtfbBudget : timeoutMs;
   const cappedCandidates = orderedCandidates.slice(0, 12);
 
   for (let candIdx = 0; candIdx < cappedCandidates.length; candIdx++) {
@@ -367,10 +387,11 @@ export async function routeChatCompletion({
     }
 
     const maxKeysForProvider = candIdx === 0 ? Math.min(keySlots.length, 2) : 1;
-    const candTimeout = Math.min(
-      effectiveTimeout,
-      PROVIDER_META[cand.provider]?.timeoutMs || effectiveTimeout
-    );
+    // For streams the provider timeoutMs hint bounds full completion, not
+    // time-to-first-byte, so the payload-aware TTFB budget wins instead.
+    const candTimeout = isStreamRequest
+      ? effectiveTimeout
+      : Math.min(effectiveTimeout, PROVIDER_META[cand.provider]?.timeoutMs || effectiveTimeout);
     for (let k = 0; k < maxKeysForProvider; k++) {
       const slot = keySlots[k];
       const controller = new AbortController();
@@ -544,8 +565,11 @@ export async function routeChatCompletion({
       } catch (err) {
         clearTimeout(timer);
         const latencyMs = Date.now() - startedAt;
-        const msg = err?.name === 'AbortError' ? 'TIMEOUT' : (err?.message || 'FETCH_ERROR');
-        recordModelPerf(cand.provider, cand.model, { ok: false, latencyMs });
+        const isTtfbTimeout = err?.name === 'AbortError';
+        const msg = isTtfbTimeout ? 'TIMEOUT' : (err?.message || 'FETCH_ERROR');
+        // Our own TTFB budget aborting says nothing about upstream health —
+        // recording it would demote healthy fast providers in the EWMA sort.
+        if (!isTtfbTimeout) recordModelPerf(cand.provider, cand.model, { ok: false, latencyMs });
         markKeyResult(cand.provider, slot.index, { ok: false, status: 0, error: msg, latencyMs });
         recordAnalytics(cand.provider, slot.index, {
           ok: false,

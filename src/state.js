@@ -245,6 +245,11 @@ export function markKeyResult(provider, index, { ok, status, error, latencyMs, r
   let cooldownMs = 30_000;
   let reason = s.lastError;
 
+  // A TTFB/timeout abort is usually caused by our own short budget on a large
+  // payload, not a provider outage — rest the key briefly instead of 30 s so a
+  // burst of big-agent requests cannot cool every fast provider out of rotation.
+  const isTtfbTimeout = status === 0 && /timeout|abort/i.test(String(error || ''));
+
   if (status === 402) {
     cooldownMs = 24 * 60 * 60 * 1000;
     reason = '402 Payment/Credits required (demoted)';
@@ -254,6 +259,9 @@ export function markKeyResult(provider, index, { ok, status, error, latencyMs, r
   } else if (status === 429) {
     cooldownMs = retryAfterSec ? Math.min(retryAfterSec * 1000, 10 * 60 * 1000) : 90_000;
     reason = '429 Rate limited';
+  } else if (isTtfbTimeout) {
+    cooldownMs = 15_000;
+    reason = 'TTFB timeout (short rest)';
   } else if (status >= 500 || status === 0) {
     cooldownMs = status === 503 ? 10_000 : 30_000;
   }

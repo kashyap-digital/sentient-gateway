@@ -1084,6 +1084,48 @@ export function applyQuotaSaver(payload, group, intent, groupDefaultMax = 4096) 
     }
   }
 
+  // 2b. Deep compaction for very large agent transcripts. Hour-long coding
+  // sessions can reach 80k+ tokens; shipping that whole payload to every
+  // candidate provider blows TTFB budgets and TPM rate limits, which the
+  // client then sees as "no answer". Trim oversized middle turns (keeping the
+  // leading system prompt and the recent tail verbatim) when the transcript is
+  // far beyond the compact trigger.
+  const DEEP_COMPACT_TOKENS = 30000;
+  if (quotaConfig.compactHistory && intent?.estimatedTokens > DEEP_COMPACT_TOKENS && Array.isArray(working.messages)) {
+    const msgs = working.messages;
+    const keepTail = 8;
+    const cutoff = Math.max(1, msgs.length - keepTail);
+    let deepSaved = 0;
+    const deepNext = msgs.map((m, idx) => {
+      if (idx >= cutoff) return m;
+      if (idx === 0 && m.role === 'system') return m;
+      if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1200) {
+        const c = `${m.content.slice(0, 300)}\n...[quota-saver deep-compacted ${m.content.length - 500} chars]...\n${m.content.slice(-200)}`;
+        deepSaved += m.content.length - c.length;
+        return { ...m, content: c };
+      }
+      if ((m.role === 'user' || m.role === 'assistant') && !Array.isArray(m.tool_calls)) {
+        const text = typeof m.content === 'string'
+          ? m.content
+          : (Array.isArray(m.content) ? m.content.map(p => (typeof p === 'string' ? p : p?.text || '')).join('') : '');
+        if (text.length > 4000) {
+          const c = `${text.slice(0, 1500)}\n...[quota-saver deep-compacted ${text.length - 1900} chars]...\n${text.slice(-400)}`;
+          deepSaved += text.length - c.length;
+          return { ...m, content: c };
+        }
+      }
+      return m;
+    });
+    if (deepSaved > 0) {
+      compacted = true;
+      const deepTokens = Math.ceil(deepSaved / 3.8);
+      savedTokens += deepTokens;
+      quotaState.savedTokensEst += deepTokens;
+      quotaState.compactedRequests += 1;
+      working = { ...working, messages: deepNext };
+    }
+  }
+
   return { payload: working, savedTokens, clampedMaxTokens, compacted };
 }
 

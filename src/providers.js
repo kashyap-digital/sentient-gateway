@@ -572,6 +572,11 @@ function normalizeOpenAISSEChunk(obj, state) {
     }
     if (typeof rawDelta.content === 'string') {
       cleanDelta.content = rawDelta.content;
+    } else if (typeof rawDelta.content === 'number' && Number.isFinite(rawDelta.content)) {
+      // Some upstreams (Workers AI) occasionally emit `"content": 1` instead of
+      // a string; coercing keeps the chunk schema-valid for OpenAI-compatible
+      // clients that would otherwise throw "Invalid stream event".
+      cleanDelta.content = String(rawDelta.content);
     } else if (Array.isArray(rawDelta.content)) {
       const joined = rawDelta.content.map(p => (typeof p === 'string' ? p : p?.text || '')).join('');
       if (joined) cleanDelta.content = joined;

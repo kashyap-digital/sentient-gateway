@@ -42,7 +42,15 @@ import {
   getEvolutionSnapshot,
   runServerEvolutionCycle,
   rollbackEvolution,
-  getConfigEpoch
+  getConfigEpoch,
+  getRenderBridgeStatus,
+  applyProbeReportToState,
+  listSchedules,
+  saveSchedule,
+  deleteSchedule,
+  getDueSchedules,
+  markScheduleRun,
+  listPublishPacks
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -116,7 +124,10 @@ import {
   listPipelineRuns,
   runSmartPipeline,
   synthesizeEvolutionFeature,
-  applyEvolutionProposalDecision
+  applyEvolutionProposalDecision,
+  pingRenderHealth,
+  tryOffloadToRender,
+  generateAndStorePublishPack
 } from './agent.js';
 
 const CORS_HEADERS = {
@@ -958,6 +969,50 @@ async function handleVisionOCR(request, env, ctx) {
   });
 }
 
+async function executeScheduleItem({ env, ctx, sched }) {
+  let out;
+  try {
+    if (sched.taskType === 'probe_all') {
+      const off = await tryOffloadToRender({ env, ctx, path: '/internal/probe-all', body: { pushToGateway: true }, timeoutMs: 15000 });
+      if (off.offloaded) {
+        await applyProbeReportToState(env, off.json?.report);
+        out = { ok: true, via: 'render', summary: `Probed ${off.json?.report?.totalChecked || 0} models (${off.json?.report?.healthyCount || 0} healthy)` };
+      } else {
+        const synced = await syncDynamicCatalog(env, ctx);
+        out = { ok: true, via: 'edge_sync_fallback', summary: `Sync fallback sources=${synced.sources?.length || 0}` };
+      }
+    } else if (sched.taskType === 'evolve_cycle') {
+      const evo = await runServerEvolutionCycle(env);
+      out = { ok: true, via: 'edge', summary: `Epoch v${evo.epoch} verified=${evo.summary?.verifiedCount || 0}` };
+    } else if (sched.taskType === 'novel_publish_prep') {
+      const prep = await generateAndStorePublishPack({
+        env,
+        ctx,
+        title: sched.name,
+        content: sched.input || 'Prepare daily chapter metadata template.'
+      });
+      out = { ok: Boolean(prep.ok), via: 'edge', summary: prep.ok ? `Pack ${prep.pack.id} ready` : (prep.error || 'failed'), pack: prep.pack };
+    } else if (sched.taskType === 'agent') {
+      const off = await tryOffloadToRender({ env, ctx, path: '/internal/agent/deep', body: { prompt: sched.input, maxSteps: 10 }, timeoutMs: 12000 });
+      const res = off.offloaded ? off.json : await runGatewayAgentLoop({ env, ctx, messages: [{ role: 'user', content: sched.input || 'Status check' }], maxSteps: 5 });
+      out = { ok: Boolean(res?.ok), via: off.offloaded ? 'render' : 'edge', summary: String(res?.reply || res?.error || '').slice(0, 200) };
+    } else {
+      const target = sched.targetId || 'deep-intent-research';
+      const off = await tryOffloadToRender({ env, ctx, path: '/internal/pipelines/run', body: { pipelineId: target, input: sched.input || '' }, timeoutMs: 12000 });
+      const res = off.offloaded ? off.json : await runSmartPipeline({ env, ctx, pipelineOrId: target, input: sched.input || '' });
+      out = { ok: Boolean(res?.ok), via: off.offloaded ? 'render' : 'edge', summary: String(res?.output || res?.error || '').slice(0, 200) };
+    }
+  } catch (err) {
+    out = { ok: false, summary: err?.message || 'schedule failed' };
+  }
+
+  await markScheduleRun(env, sched.id, out);
+  if (sched.notifyTelegram) {
+    await sendAlertNow(`Cron [${sched.name}] (${out.ok ? 'OK' : 'FAIL'})`, { summary: out.summary, via: out.via }).catch(() => {});
+  }
+  return out;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -1423,6 +1478,69 @@ export default {
         const res = await rollbackEvolution(env);
         return jsonResponse(res, res.ok ? 200 : 400);
       }
+      if (request.method === 'POST' && path === '/v1/admin/evolve/apply-probe') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const res = await applyProbeReportToState(env, body);
+        return jsonResponse(res, res.ok ? 200 : 400);
+      }
+      if (request.method === 'GET' && path === '/v1/admin/render/status') {
+        if (url.searchParams.get('ping') === 'true') await pingRenderHealth({ env });
+        return jsonResponse({ ok: true, renderBridge: getRenderBridgeStatus(env) });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/render/probe') {
+        const off = await tryOffloadToRender({ env, ctx, path: '/internal/probe-all', body: { pushToGateway: true }, timeoutMs: 15000 });
+        if (off.offloaded) {
+          await applyProbeReportToState(env, off.json?.report);
+          return jsonResponse({ ok: true, via: 'render', latencyMs: off.latencyMs, report: off.json?.report });
+        }
+        return jsonResponse({ ok: false, via: 'edge', reason: off.reason, renderBridge: getRenderBridgeStatus(env) }, 503);
+      }
+      if (request.method === 'GET' && path === '/v1/admin/schedules') {
+        return jsonResponse({ ok: true, schedules: listSchedules() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/schedules') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        try {
+          const schedule = await saveSchedule(env, body || {});
+          return jsonResponse({ ok: true, schedule });
+        } catch (err) {
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      const schedRunMatch = path.match(/^\/v1\/admin\/schedules\/([a-zA-Z0-9_-]+)\/run$/);
+      if (request.method === 'POST' && schedRunMatch) {
+        const s = listSchedules().find(x => x.id === schedRunMatch[1]);
+        if (!s) return jsonResponse({ error: { message: 'Schedule not found' } }, 404);
+        const out = await executeScheduleItem({ env, ctx, sched: s });
+        return jsonResponse(out, out.ok ? 200 : 503);
+      }
+      const delSched = path.match(/^\/v1\/admin\/schedules\/([a-zA-Z0-9_-]+)$/);
+      if (request.method === 'DELETE' && delSched) {
+        const deleted = await deleteSchedule(env, delSched[1]);
+        return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
+      }
+      if (request.method === 'GET' && path === '/v1/admin/publish-packs') {
+        return jsonResponse({ ok: true, packs: listPublishPacks(15) });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/publish-prep') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const res = await generateAndStorePublishPack({
+          env,
+          ctx,
+          title: body?.title,
+          chapterNumber: body?.chapterNumber,
+          content: body?.content || body?.text,
+          authorNote: body?.authorNote
+        });
+        if (res.ok && body?.notifyTelegram) {
+          const msg = `Publish Pack Ready: ${res.pack.title}\nTags: ${(res.pack.tags || []).join(', ')}\n\n${res.pack.announcementPost}`;
+          await sendAlertNow(msg, { packId: res.pack.id, summary: res.pack.summary }).catch(() => {});
+        }
+        return jsonResponse(res, res.ok ? 200 : (res.status || 503));
+      }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.
       if (request.method === 'GET' && path === '/v1/admin/backup') {
@@ -1590,6 +1708,21 @@ export default {
       if (request.method === 'POST' && pipeRunMatch) {
         let body;
         try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const pipeDef = getPipeline(pipeRunMatch[1]);
+        const rbCfg = getServerManagerConfig().renderBridge;
+        const shouldOffload = body?.offload === 'render' || Boolean(body?.async)
+          || (rbCfg?.offloadDeepPipelines !== false && (pipeDef?.steps?.length || 0) > 3);
+        if (shouldOffload && body?.offload !== 'edge') {
+          const off = await tryOffloadToRender({
+            env,
+            ctx,
+            path: '/internal/pipelines/run',
+            body: { pipelineId: pipeRunMatch[1], input: body?.input ?? body?.prompt ?? '', vars: body?.vars || {}, async: Boolean(body?.async) }
+          });
+          if (off.offloaded) {
+            return jsonResponse({ ...off.json, offloadedTo: 'render' }, off.status, { 'X-Gateway-Executor': 'render' });
+          }
+        }
         const res = await runSmartPipeline({
           env,
           ctx,
@@ -1631,6 +1764,27 @@ export default {
       if (authCtx.allowedGroups && !authCtx.allowedGroups.includes(grp)) {
         return jsonResponse({ error: { message: `Token not allowed for group: ${grp}` } }, 403);
       }
+      const reqSteps = Number(body.max_steps ?? body.maxSteps ?? 5);
+      const rbCfg = getServerManagerConfig().renderBridge;
+      const shouldOffloadAgent = body?.offload === 'render' || Boolean(body?.async)
+        || (rbCfg?.offloadDeepAgents !== false && reqSteps > 5);
+      if (shouldOffloadAgent && body?.offload !== 'edge') {
+        const off = await tryOffloadToRender({
+          env,
+          ctx,
+          path: '/internal/agent/deep',
+          body: {
+            messages,
+            group: grp,
+            skill: body.skill || request.headers.get('x-gateway-skill') || null,
+            maxSteps: reqSteps,
+            async: Boolean(body?.async)
+          }
+        });
+        if (off.offloaded) {
+          return jsonResponse({ ...off.json, offloadedTo: 'render' }, off.status, { 'X-Gateway-Executor': 'render' });
+        }
+      }
       const res = await runGatewayAgentLoop({
         env,
         ctx,
@@ -1638,7 +1792,7 @@ export default {
         group: grp,
         skillId: body.skill || request.headers.get('x-gateway-skill') || null,
         useMcps: body.use_mcps ?? body.useMcps ?? null,
-        maxSteps: body.max_steps ?? body.maxSteps ?? 5,
+        maxSteps: reqSteps,
         sessionKey: computeSessionKey(request, body, grp)
       });
       if (!res.ok) {
@@ -1761,10 +1915,21 @@ export default {
     await hydrateSkillsAndMcpsFromKV(env);
     await hydratePipelinesFromKV(env);
     ctx.waitUntil((async () => {
+      // 1. Keep Render companion warm within 750h/mo single-service budget
+      const mgr = getServerManagerConfig();
+      if (mgr.renderBridge?.keepWarm !== false) {
+        await pingRenderHealth({ env }).catch(() => {});
+      }
+      // 2. Sync dynamic catalog + run self-evolution cycle
       await syncDynamicCatalog(env, ctx);
       const evo = await runServerEvolutionCycle(env);
       if (evo?.summary && (evo.summary.promoted.length > 0 || evo.summary.quarantined.length > 0)) {
         await sendAlertNow('Gateway Evolution Digest', evo.summary).catch(() => {});
+      }
+      // 3. Execute due durable KV cron schedules (delegating heavy jobs to Render or running on Edge)
+      const due = getDueSchedules(new Date());
+      for (const sched of due.slice(0, 5)) {
+        await executeScheduleItem({ env, ctx, sched }).catch(() => {});
       }
     })());
     // PHASE 2: Check exhaustion alerts and send Telegram notifications

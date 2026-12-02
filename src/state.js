@@ -94,12 +94,32 @@ const DEFAULT_SERVER_MANAGER = {
   verifiedToolsOnly: true,
   autoReasoningLow: true,
   globalRpmLimit: 0,
+  renderBridge: {
+    enabled: true,
+    url: '',
+    keepWarm: true,
+    offloadDeepPipelines: true,
+    offloadDeepAgents: true,
+    circuitTimeoutMs: 2500
+  },
   updatedAt: null
 };
 
 let serverManagerConfig = {
   ...DEFAULT_SERVER_MANAGER,
-  enabledEndpoints: { ...DEFAULT_SERVER_MANAGER.enabledEndpoints }
+  enabledEndpoints: { ...DEFAULT_SERVER_MANAGER.enabledEndpoints },
+  renderBridge: { ...DEFAULT_SERVER_MANAGER.renderBridge }
+};
+
+let schedulesStore = {};     // id -> { id, name, taskType, targetId, input, intervalMinutes, dailyUtcHHMM, enabled, notifyTelegram, lastRunAt, nextRunAt, lastStatus, lastOutputPreview }
+let publishPacksStore = [];  // ring buffer (max 15 multi-platform chapter release bundles)
+const renderBridgeRuntime = {
+  warm: false,
+  lastPingAt: null,
+  lastLatencyMs: null,
+  lastError: null,
+  circuitOpenUntil: 0,
+  lastProbeAt: null
 };
 let cacheEpoch = 1;
 const globalRpmBucket = { windowStart: 0, count: 0 };
@@ -130,15 +150,17 @@ export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
-    noteKvRead(7);
-    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw] = await Promise.all([
+    noteKvRead(9);
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
       env.GATEWAY_KV.get('deadmodels:v1', 'json'),
       env.GATEWAY_KV.get('telemetry:v1', 'json'),
       env.GATEWAY_KV.get('tokens:v1', 'json'),
       env.GATEWAY_KV.get('manager:v1', 'json'),
-      env.GATEWAY_KV.get('evolution:v1', 'json')
+      env.GATEWAY_KV.get('evolution:v1', 'json'),
+      env.GATEWAY_KV.get('schedules:v1', 'json'),
+      env.GATEWAY_KV.get('publishprep:v1', 'json')
     ]);
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
@@ -170,9 +192,15 @@ export async function hydrateFromKV(env) {
         enabledEndpoints: {
           ...DEFAULT_SERVER_MANAGER.enabledEndpoints,
           ...(mgrRaw.enabledEndpoints || {})
+        },
+        renderBridge: {
+          ...DEFAULT_SERVER_MANAGER.renderBridge,
+          ...(mgrRaw.renderBridge || {})
         }
       };
     }
+    if (schedRaw && typeof schedRaw === 'object') schedulesStore = schedRaw;
+    if (Array.isArray(pubRaw)) publishPacksStore = pubRaw.slice(0, 15);
     if (evRaw && typeof evRaw === 'object') {
       evolutionState = {
         ...DEFAULT_EVOLUTION_STATE,
@@ -370,10 +398,161 @@ export function getServerManagerConfig() {
   return {
     ...serverManagerConfig,
     enabledEndpoints: { ...serverManagerConfig.enabledEndpoints },
+    renderBridge: { ...DEFAULT_SERVER_MANAGER.renderBridge, ...(serverManagerConfig.renderBridge || {}) },
     disabledProviders: [...(serverManagerConfig.disabledProviders || [])],
     providerPriority: [...(serverManagerConfig.providerPriority || [])],
     cacheEpoch
   };
+}
+
+export function resolveRenderEndpoint(env) {
+  const rb = serverManagerConfig.renderBridge || DEFAULT_SERVER_MANAGER.renderBridge;
+  if (rb.enabled === false) return null;
+  const raw = String(rb.url || env?.RENDER_URL || '').trim().replace(/\/+$/, '');
+  return raw ? raw : null;
+}
+
+export function getRenderBridgeStatus(env) {
+  const url = resolveRenderEndpoint(env);
+  return {
+    configured: Boolean(url),
+    url: url || null,
+    enabled: serverManagerConfig.renderBridge?.enabled !== false,
+    keepWarm: serverManagerConfig.renderBridge?.keepWarm !== false,
+    offloadDeepPipelines: serverManagerConfig.renderBridge?.offloadDeepPipelines !== false,
+    offloadDeepAgents: serverManagerConfig.renderBridge?.offloadDeepAgents !== false,
+    warm: renderBridgeRuntime.warm,
+    circuitOpen: Date.now() < (renderBridgeRuntime.circuitOpenUntil || 0),
+    lastPingAt: renderBridgeRuntime.lastPingAt,
+    lastLatencyMs: renderBridgeRuntime.lastLatencyMs,
+    lastError: renderBridgeRuntime.lastError,
+    lastProbeAt: renderBridgeRuntime.lastProbeAt
+  };
+}
+
+export function noteRenderBridgePing({ ok, latencyMs = 0, error = null }) {
+  renderBridgeRuntime.lastPingAt = new Date().toISOString();
+  renderBridgeRuntime.lastLatencyMs = latencyMs;
+  if (ok) {
+    renderBridgeRuntime.warm = true;
+    renderBridgeRuntime.lastError = null;
+    renderBridgeRuntime.circuitOpenUntil = 0;
+  } else {
+    renderBridgeRuntime.warm = false;
+    renderBridgeRuntime.lastError = error ? String(error).slice(0, 140) : 'unreachable';
+    // Short 45s circuit breaker so sleeping Render boots asynchronously without stalling live requests
+    renderBridgeRuntime.circuitOpenUntil = Date.now() + 45_000;
+  }
+}
+
+export async function applyProbeReportToState(env, probeReport) {
+  if (!probeReport || !Array.isArray(probeReport.results)) return { ok: false, error: 'Invalid probe report' };
+  let updated = 0;
+  let deadMarked = 0;
+  for (const r of probeReport.results) {
+    if (!r || r.skipped || !r.provider || !r.model) continue;
+    recordModelPerf(r.provider, r.model, { ok: Boolean(r.ok), latencyMs: Number(r.latencyMs || 0) });
+    updated++;
+    if (!r.ok && (r.status === 404 || r.status === 410)) {
+      await markModelDead(env, r.provider, r.model, r.status, r.error || 'render_probe_404');
+      deadMarked++;
+    }
+  }
+  renderBridgeRuntime.lastProbeAt = probeReport.probedAt || new Date().toISOString();
+  evolutionState.epoch = (evolutionState.epoch || 1) + 1;
+  await persistEvolutionKV(env);
+  return { ok: true, updated, deadMarked, epoch: evolutionState.epoch };
+}
+
+export function listSchedules() {
+  return Object.values(schedulesStore);
+}
+
+export async function saveSchedule(env, input) {
+  const id = String(input?.id || `sched_${Date.now().toString(36)}`).trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  if (!id) throw new Error('Valid schedule id required');
+  const intervalMinutes = Math.max(10, Number(input?.intervalMinutes || 60));
+  const dailyUtcHHMM = input?.dailyUtcHHMM ? String(input.dailyUtcHHMM).trim() : null;
+  const item = {
+    id,
+    name: String(input?.name || id).slice(0, 80),
+    taskType: ['probe_all', 'pipeline', 'agent', 'evolve_cycle', 'novel_publish_prep'].includes(input?.taskType) ? input.taskType : 'pipeline',
+    targetId: String(input?.targetId || 'novel-publish-prep').slice(0, 80),
+    input: String(input?.input || '').slice(0, 4000),
+    intervalMinutes,
+    dailyUtcHHMM,
+    enabled: input?.enabled !== false,
+    notifyTelegram: input?.notifyTelegram !== false,
+    lastRunAt: schedulesStore[id]?.lastRunAt || null,
+    lastStatus: schedulesStore[id]?.lastStatus || null,
+    lastResult: schedulesStore[id]?.lastResult || null,
+    updatedAt: new Date().toISOString()
+  };
+  schedulesStore[id] = item;
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('schedules:v1', JSON.stringify(schedulesStore));
+    kvLoadedAt = Date.now();
+  }
+  return item;
+}
+
+export async function deleteSchedule(env, id) {
+  if (!schedulesStore[id]) return false;
+  delete schedulesStore[id];
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('schedules:v1', JSON.stringify(schedulesStore));
+    kvLoadedAt = Date.now();
+  }
+  return true;
+}
+
+export function getDueSchedules(now = new Date()) {
+  const due = [];
+  const nowMs = now.getTime();
+  const hhmm = now.toISOString().slice(11, 16);
+  const today = now.toISOString().slice(0, 10);
+
+  for (const s of Object.values(schedulesStore)) {
+    if (!s.enabled) continue;
+    const lastMs = s.lastRunAt ? Date.parse(s.lastRunAt) : 0;
+    if (s.dailyUtcHHMM) {
+      const lastDay = s.lastRunAt ? s.lastRunAt.slice(0, 10) : '';
+      if (lastDay !== today && hhmm >= s.dailyUtcHHMM) due.push(s);
+    } else {
+      const waitMs = (Number(s.intervalMinutes || 60) * 60_000) - 30_000;
+      if (!lastMs || (nowMs - lastMs >= waitMs)) due.push(s);
+    }
+  }
+  return due;
+}
+
+export async function markScheduleRun(env, id, { ok, summary }) {
+  if (!schedulesStore[id]) return null;
+  schedulesStore[id].lastRunAt = new Date().toISOString();
+  schedulesStore[id].lastStatus = ok ? 'ok' : 'failed';
+  schedulesStore[id].lastResult = String(summary || '').slice(0, 300);
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('schedules:v1', JSON.stringify(schedulesStore)).catch(() => {});
+  }
+  return schedulesStore[id];
+}
+
+export function listPublishPacks(limit = 15) {
+  return publishPacksStore.slice(0, limit);
+}
+
+export async function savePublishPack(env, pack) {
+  const rec = {
+    id: `pub_${Date.now().toString(36)}`,
+    createdAt: new Date().toISOString(),
+    ...pack
+  };
+  publishPacksStore.unshift(rec);
+  if (publishPacksStore.length > 15) publishPacksStore.length = 15;
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('publishprep:v1', JSON.stringify(publishPacksStore)).catch(() => {});
+  }
+  return rec;
 }
 
 export function getCacheEpoch() {
@@ -442,6 +621,19 @@ export async function updateServerManagerConfig(env, patch = {}) {
       if (patch.enabledEndpoints[k] !== undefined) ep[k] = Boolean(patch.enabledEndpoints[k]);
     }
     next.enabledEndpoints = ep;
+  }
+  if (patch.renderBridge && typeof patch.renderBridge === 'object') {
+    const rb = { ...DEFAULT_SERVER_MANAGER.renderBridge, ...(next.renderBridge || {}) };
+    if (patch.renderBridge.enabled !== undefined) rb.enabled = Boolean(patch.renderBridge.enabled);
+    if (patch.renderBridge.url !== undefined) rb.url = String(patch.renderBridge.url || '').trim().replace(/\/+$/, '').slice(0, 300);
+    if (patch.renderBridge.keepWarm !== undefined) rb.keepWarm = Boolean(patch.renderBridge.keepWarm);
+    if (patch.renderBridge.offloadDeepPipelines !== undefined) rb.offloadDeepPipelines = Boolean(patch.renderBridge.offloadDeepPipelines);
+    if (patch.renderBridge.offloadDeepAgents !== undefined) rb.offloadDeepAgents = Boolean(patch.renderBridge.offloadDeepAgents);
+    if (patch.renderBridge.circuitTimeoutMs !== undefined) {
+      const cMs = Number(patch.renderBridge.circuitTimeoutMs);
+      if (Number.isFinite(cMs)) rb.circuitTimeoutMs = Math.min(10000, Math.max(800, Math.trunc(cMs)));
+    }
+    next.renderBridge = rb;
   }
   next.updatedAt = new Date().toISOString();
   serverManagerConfig = next;
@@ -1150,6 +1342,7 @@ export function getStatusSnapshot(env) {
       kvState: Boolean(env?.GATEWAY_KV)
     },
     serverManager: getServerManagerConfig(),
+    renderBridge: getRenderBridgeStatus(env),
     evolution: {
       epoch: getConfigEpoch(),
       dynamicVerifiedCount: evolutionState.dynamicVerifiedTools.length,

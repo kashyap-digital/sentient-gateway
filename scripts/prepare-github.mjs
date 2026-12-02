@@ -60,6 +60,7 @@ function loadKnownSecrets() {
         add(s.telegram?.botToken);
         add(s.telegram?.chatId);
         add(s.puter?.authToken);
+        add(s.render?.sharedSecret);
         for (const [, keys] of Object.entries(s.providers || {})) add(keys);
       } else {
         for (const line of readFileSync(f, 'utf-8').split('\n')) {
@@ -97,6 +98,16 @@ for (const f of walk(join(ROOT, 'src'))) {
 }
 console.log(`  src/       ${readdirSync(join(OUT, 'src')).length} files`);
 
+// 1b. Render companion service
+if (existsSync(join(ROOT, 'render'))) {
+  mkdirSync(join(OUT, 'render'), { recursive: true });
+  for (const f of walk(join(ROOT, 'render'))) {
+    mkdirSync(dirname(join(OUT, 'render', f.rel)), { recursive: true });
+    copyFileSync(f.abs, join(OUT, 'render', f.rel));
+  }
+  console.log(`  render/    ${readdirSync(join(OUT, 'render')).length} files`);
+}
+
 // 2. Scripts (drop the deploy/backup helpers that need live credentials by default?
 //    they read from env now, so keep them — but flag the two that talk to Cloudflare)
 const KEEP_SCRIPTS = new Set([
@@ -115,8 +126,8 @@ for (const f of walk(join(ROOT, 'scripts'))) {
 }
 console.log(`  scripts/   ${readdirSync(join(OUT, 'scripts')).length} files (curated)`);
 
-// 3. Templates
-for (const t of ['.gitignore', '.env.example']) {
+// 3. Templates & Render Blueprint
+for (const t of ['.gitignore', '.env.example', 'render.yaml']) {
   if (existsSync(join(ROOT, t))) {
     copyFileSync(join(ROOT, t), join(OUT, t));
     console.log(`  ${t}`);
@@ -183,6 +194,7 @@ writeFileSync(join(OUT, 'package.json'), JSON.stringify({
   type: 'module',
   description: 'Unified free-tier AI gateway for Cloudflare Workers — smart routing across 20+ providers with RPM limits, budget caps, analytics, caching, A/B testing and Puter.js frontier-model fallback.',
   scripts: {
+    start: 'node render/server.mjs',
     bundle: 'node scripts/bundle.mjs',
     deploy: 'node scripts/deploy-and-backup.mjs',
     backup: 'node scripts/backup-to-cloudflare.mjs',

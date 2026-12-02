@@ -32,6 +32,8 @@ export function buildWorkerEnv(secrets) {
     COHERE_KEYS: JSON.stringify(p.cohere || []),
     XKIRO_KEYS: JSON.stringify(p.xkiro || []),
     FREEMODEL_KEYS: JSON.stringify(p.freemodel || []),
-    ANYAPI_KEYS: JSON.stringify(p.anyapi || [])
+    ANYAPI_KEYS: JSON.stringify(p.anyapi || []),
+    ...(secrets.render?.url ? { RENDER_URL: secrets.render.url } : {}),
+    ...(secrets.render?.sharedSecret ? { RENDER_SHARED_SECRET: secrets.render.sharedSecret } : {})
   };
 }

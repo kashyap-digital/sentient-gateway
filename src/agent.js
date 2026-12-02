@@ -15,7 +15,11 @@ import {
   getEvolutionSnapshot,
   stageEvolutionProposal,
   resolveEvolutionProposal,
-  bumpConfigEpoch
+  bumpConfigEpoch,
+  resolveRenderEndpoint,
+  noteRenderBridgePing,
+  getServerManagerConfig,
+  savePublishPack
 } from './state.js';
 import { executeStructuredJson } from './structured.js';
 
@@ -365,6 +369,59 @@ export const DEFAULT_PIPELINES = {
         group: 'text',
         maxTokens: 1500,
         promptTemplate: 'Rewrite and polish the draft applying every critique point cleanly:\n\nDraft:\n{{steps.draft}}\n\nCritique:\n{{steps.critique}}'
+      }
+    ]
+  },
+  'novel-publish-prep': {
+    id: 'novel-publish-prep',
+    name: 'Novel -> Royal Road / ScribbleHub / Inkstone Publish Pack',
+    builtin: true,
+    description: 'Polishes a novel chapter and synthesizes clean Royal Road HTML, ScribbleHub HTML, Inkstone text, Author Notes, and teaser announcement.',
+    steps: [
+      {
+        id: 'polish',
+        type: 'llm',
+        group: 'assistant',
+        skill: 'creative-writing',
+        maxTokens: 1800,
+        promptTemplate: 'Check pacing, typos, and paragraph breaks cleanly without changing the author voice. Output brief polish notes + any typo fixes:\n\n{{input}}'
+      },
+      {
+        id: 'formats',
+        type: 'parallel',
+        branches: [
+          {
+            id: 'royalroad',
+            group: 'text',
+            maxTokens: 1200,
+            promptTemplate: 'Create a warm, engaging Royal Road Author Note (top pre-chapter note + short bottom hook encouraging ratings/follows) + clean <p> formatted excerpt/recap based on:\n{{input}}'
+          },
+          {
+            id: 'teaser',
+            group: 'text',
+            maxTokens: 800,
+            promptTemplate: 'Create a 2-sentence spoiler-free chapter release announcement for Discord/Telegram + 5 genre/trope tags from:\n{{input}}'
+          }
+        ]
+      },
+      {
+        id: 'bundle',
+        type: 'json',
+        group: 'agent',
+        schema: {
+          type: 'object',
+          required: ['title', 'summary', 'royalRoadAuthorNote', 'scribbleHubBlurb', 'inkstoneSummary', 'announcementPost', 'tags'],
+          properties: {
+            title: { type: 'string' },
+            summary: { type: 'string' },
+            royalRoadAuthorNote: { type: 'string' },
+            scribbleHubBlurb: { type: 'string' },
+            inkstoneSummary: { type: 'string' },
+            announcementPost: { type: 'string' },
+            tags: { type: 'array', items: { type: 'string' } }
+          }
+        },
+        promptTemplate: 'Package a structured multi-platform release bundle JSON from:\nInput:\n{{input}}\n\nPolish Notes:\n{{steps.polish}}\n\nFormatted Snippets:\n{{prev}}'
       }
     ]
   }
@@ -819,4 +876,99 @@ export async function applyEvolutionProposalDecision(env, proposalId, decision =
     }
   }
   return { ok: true, proposal: resolved, ...(activated ? { activated } : {}) };
+}
+
+/**
+ * Render Companion Bridge (with circuit-breaker & zero-stall fallback to Edge).
+ */
+export async function pingRenderHealth({ env }) {
+  const url = resolveRenderEndpoint(env);
+  if (!url) return { ok: false, configured: false };
+  const t0 = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(`${url}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    const lat = Date.now() - t0;
+    const json = await res.json().catch(() => ({}));
+    noteRenderBridgePing({ ok: res.ok, latencyMs: lat, error: res.ok ? null : `HTTP ${res.status}` });
+    return { ok: res.ok, configured: true, latencyMs: lat, health: json };
+  } catch (err) {
+    clearTimeout(timer);
+    const lat = Date.now() - t0;
+    noteRenderBridgePing({ ok: false, latencyMs: lat, error: err?.message || 'timeout' });
+    return { ok: false, configured: true, latencyMs: lat, error: err?.message || 'timeout' };
+  }
+}
+
+export async function tryOffloadToRender({ env, ctx, path, body, timeoutMs = null }) {
+  const url = resolveRenderEndpoint(env);
+  if (!url) return { offloaded: false, reason: 'not_configured' };
+
+  const mgr = getServerManagerConfig();
+  const secret = String(env?.RENDER_SHARED_SECRET || env?.GATEWAY_TOKEN || '').trim();
+  const budgetMs = Number(timeoutMs || mgr.renderBridge?.circuitTimeoutMs || 2500);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(budgetMs, body?.async ? 4000 : 12000));
+  const t0 = Date.now();
+  try {
+    const res = await fetch(`${url}${path}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(secret ? { 'X-Render-Secret': secret, Authorization: `Bearer ${secret}` } : {})
+      },
+      body: JSON.stringify(body || {}),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    const lat = Date.now() - t0;
+    if (!res.ok && res.status >= 500) {
+      noteRenderBridgePing({ ok: false, latencyMs: lat, error: `HTTP ${res.status}` });
+      return { offloaded: false, reason: `render_http_${res.status}` };
+    }
+    const json = await res.json();
+    noteRenderBridgePing({ ok: true, latencyMs: lat });
+    return { offloaded: true, status: res.status, latencyMs: lat, json };
+  } catch (err) {
+    clearTimeout(timer);
+    noteRenderBridgePing({ ok: false, latencyMs: Date.now() - t0, error: err?.message });
+    // Trigger async wakeup in background so next call is warm
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(fetch(`${url}/health`).catch(() => {}));
+    }
+    return { offloaded: false, reason: err?.name === 'AbortError' ? 'render_waking_timeout' : (err?.message || 'render_unreachable') };
+  }
+}
+
+export async function generateAndStorePublishPack({ env, ctx, title, chapterNumber, content, authorNote }) {
+  const res = await runSmartPipeline({
+    env,
+    ctx,
+    pipelineOrId: 'novel-publish-prep',
+    input: `Chapter ${chapterNumber || '?'}: ${title || 'Untitled'}\nAuthor Note Hint: ${authorNote || 'Standard warm chapter closing'}\n\n${String(content || '').slice(0, 20000)}`
+  });
+  if (!res.ok) return res;
+  let parsed = {};
+  try { parsed = JSON.parse(res.output); } catch { parsed = { raw: res.output }; }
+  const cleanParagraphs = String(content || '')
+    .split(/\n{2,}/)
+    .map(p => p.trim())
+    .filter(Boolean)
+    .map(p => `<p>${p.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`)
+    .join('\n');
+  const pack = await savePublishPack(env, {
+    title: parsed.title || title || 'Untitled Chapter',
+    chapterNumber: chapterNumber || null,
+    summary: parsed.summary || '',
+    royalRoadHtml: `${parsed.royalRoadAuthorNote ? `<p><em>${parsed.royalRoadAuthorNote}</em></p>\n<hr/>\n` : ''}${cleanParagraphs}`,
+    scribbleHubHtml: `${parsed.scribbleHubBlurb ? `<p><strong>Recap:</strong> ${parsed.scribbleHubBlurb}</p>\n` : ''}${cleanParagraphs}`,
+    inkstoneText: String(content || ''),
+    announcementPost: parsed.announcementPost || '',
+    tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+    durationMs: res.durationMs
+  });
+  return { ok: true, pack, trace: res.trace };
 }

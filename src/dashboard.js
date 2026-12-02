@@ -283,6 +283,51 @@ export function renderDashboardHTML() {
     <pre id="evoOut" style="margin-top:8px">Ready.</pre>
   </div>
 
+  <div class="grid">
+    <div class="card">
+      <h2>Render.com Companion &amp; Cron Scheduler</h2>
+      <div id="renderInfo" class="sub" style="margin-bottom:6px">Connect to inspect Render companion status.</div>
+      <label>Render Service URL (optional override)</label>
+      <input id="rbUrl" placeholder="https://ai-gateway-render.onrender.com">
+      <div class="row" style="gap:10px;font-size:0.82rem;margin-top:6px">
+        <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="rbKeepWarm" type="checkbox" checked style="width:auto"> Keep-Warm (10m)</label>
+        <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="rbOffPipe" type="checkbox" checked style="width:auto"> Offload Pipelines</label>
+        <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="rbOffAgent" type="checkbox" checked style="width:auto"> Offload Deep Agents</label>
+      </div>
+      <div class="row">
+        <button onclick="saveRenderBridgeUI()">Save Render Bridge</button>
+        <button class="sec" onclick="pingRenderUI()">Ping /health</button>
+        <button class="sec" onclick="probeRenderUI()">Run 26-Provider Probe</button>
+      </div>
+      <label>Add Recurring Cron Job (KV <code>schedules:v1</code>)</label>
+      <div class="row">
+        <input id="scId" placeholder="job-id" style="flex:1">
+        <select id="scType" style="flex:1"><option value="novel_publish_prep">novel_publish_prep</option><option value="probe_all">probe_all</option><option value="pipeline">pipeline</option><option value="agent">agent</option><option value="evolve_cycle">evolve_cycle</option></select>
+        <input id="scDaily" placeholder="UTC HH:MM (e.g. 11:45)" style="flex:1">
+      </div>
+      <input id="scInput" placeholder="Chapter title/notes or prompt..." style="margin-top:6px">
+      <button class="sec" onclick="saveScheduleUI()">Save Cron Schedule</button>
+      <div id="scList" class="sub" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Novel Publish-Prep Pack (Royal Road / ScribbleHub / Inkstone)</h2>
+      <div class="sub" style="margin-bottom:6px">Polishes chapter text and generates ready-to-paste Royal Road HTML, ScribbleHub, Inkstone &amp; announcement posts (ban-safe, zero bot login).</div>
+      <div class="row">
+        <input id="pubChNum" type="number" placeholder="Ch #" style="width:90px">
+        <input id="pubTitle" placeholder="Chapter Title" style="flex:1">
+      </div>
+      <label>Chapter Content / Draft</label>
+      <textarea id="pubContent" placeholder="Paste chapter text here..."></textarea>
+      <div class="row">
+        <button onclick="genPublishPackUI()">Generate Publish Pack</button>
+        <button class="sec" onclick="copyPackField('royalRoadHtml')">Copy Royal Road HTML</button>
+        <button class="sec" onclick="copyPackField('announcementPost')">Copy Teaser</button>
+      </div>
+      <pre id="pubOut" style="margin-top:8px">No publish packs generated yet.</pre>
+    </div>
+  </div>
+
   <div class="card" style="margin-bottom:16px">
     <h2>Quota Manager &amp; Saver</h2>
     <div id="quotaInfo" class="sub">Loading quota state...</div>
@@ -405,6 +450,7 @@ async function refreshAll() {
     loadSkillsAndMcps();
     loadManagerAndPipelines();
     loadEvolutionUI();
+    loadRenderAndSchedulesUI();
   } catch (e) {
     $('connMsg').textContent = 'Error: ' + e.message;
   }
@@ -842,6 +888,117 @@ async function viewClientSyncUI() {
   const r = await fetch('/v1/sync/clients', { headers: headers() });
   const j = await r.json();
   $('evoOut').textContent = JSON.stringify({ epoch: j.epoch, counts: j.counts, clients: j.clients }, null, 2);
+}
+
+let latestPublishPack = null;
+async function loadRenderAndSchedulesUI() {
+  try {
+    const [rr, sr, pr] = await Promise.all([
+      fetch('/v1/admin/render/status', { headers: headers() }),
+      fetch('/v1/admin/schedules', { headers: headers() }),
+      fetch('/v1/admin/publish-packs', { headers: headers() })
+    ]);
+    if (rr.ok) {
+      const rj = await rr.json();
+      const rb = rj.renderBridge || {};
+      $('rbUrl').value = rb.url || '';
+      $('rbKeepWarm').checked = rb.keepWarm !== false;
+      $('rbOffPipe').checked = rb.offloadDeepPipelines !== false;
+      $('rbOffAgent').checked = rb.offloadDeepAgents !== false;
+      $('renderInfo').textContent = rb.configured
+        ? ('URL: ' + rb.url + ' | State: ' + (rb.warm ? 'WARM' : (rb.circuitOpen ? 'WAKING/COOL' : 'IDLE')) + (rb.lastLatencyMs ? (' (' + rb.lastLatencyMs + 'ms)') : ''))
+        : 'Render URL not configured yet (set URL above or deploy render/ blueprint + RENDER_URL secret).';
+    }
+    if (sr.ok) {
+      const sj = await sr.json();
+      $('scList').innerHTML = (sj.schedules || []).map(s =>
+        '<div style="margin:4px 0;padding:5px;background:#0a0f1d;border-radius:6px"><b>' + s.id + '</b> [' + s.taskType + '] ' + (s.dailyUtcHHMM ? ('daily ' + s.dailyUtcHHMM + ' UTC') : ('every ' + s.intervalMinutes + 'm')) + ' — ' + (s.lastStatus || 'pending') +
+        ' <button class="sec" style="padding:2px 8px;margin:0 4px" onclick="runScheduleUI(\\'' + s.id + '\\')">Run</button>' +
+        '<button class="sec" style="padding:2px 8px;margin:0" onclick="delScheduleUI(\\'' + s.id + '\\')">Del</button></div>'
+      ).join('') || 'No cron jobs scheduled yet.';
+    }
+    if (pr.ok) {
+      const pj = await pr.json();
+      if (pj.packs?.[0]) {
+        latestPublishPack = pj.packs[0];
+        $('pubOut').textContent = 'Latest Pack: ' + latestPublishPack.title + ' (' + (latestPublishPack.tags || []).join(', ') + ')\\n\\n' + (latestPublishPack.royalRoadHtml || '').slice(0, 600);
+      }
+    }
+  } catch {}
+}
+
+async function saveRenderBridgeUI() {
+  const body = {
+    renderBridge: {
+      url: $('rbUrl').value.trim(),
+      keepWarm: $('rbKeepWarm').checked,
+      offloadDeepPipelines: $('rbOffPipe').checked,
+      offloadDeepAgents: $('rbOffAgent').checked
+    }
+  };
+  await fetch('/v1/admin/manager', { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+  loadRenderAndSchedulesUI();
+}
+
+async function pingRenderUI() {
+  const r = await fetch('/v1/admin/render/status?ping=true', { headers: headers() });
+  const j = await r.json();
+  $('renderInfo').textContent = JSON.stringify(j.renderBridge);
+}
+
+async function probeRenderUI() {
+  $('renderInfo').textContent = 'Running 26-provider Render probe...';
+  const r = await fetch('/v1/admin/render/probe', { method: 'POST', headers: headers(), body: '{}' });
+  $('renderInfo').textContent = JSON.stringify(await r.json());
+}
+
+async function saveScheduleUI() {
+  const body = {
+    id: $('scId').value.trim() || undefined,
+    name: $('scId').value.trim() || $('scType').value,
+    taskType: $('scType').value,
+    dailyUtcHHMM: $('scDaily').value.trim() || null,
+    input: $('scInput').value.trim(),
+    notifyTelegram: true
+  };
+  await fetch('/v1/admin/schedules', { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+  loadRenderAndSchedulesUI();
+}
+
+async function runScheduleUI(id) {
+  await fetch('/v1/admin/schedules/' + encodeURIComponent(id) + '/run', { method: 'POST', headers: headers(), body: '{}' });
+  loadRenderAndSchedulesUI();
+}
+
+async function delScheduleUI(id) {
+  await fetch('/v1/admin/schedules/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
+  loadRenderAndSchedulesUI();
+}
+
+async function genPublishPackUI() {
+  $('pubOut').textContent = 'Generating multi-platform publish pack...';
+  const r = await fetch('/v1/admin/publish-prep', {
+    method: 'POST',
+    headers: headers(),
+    body: JSON.stringify({
+      chapterNumber: Number($('pubChNum').value) || null,
+      title: $('pubTitle').value.trim() || 'Untitled Chapter',
+      content: $('pubContent').value.trim(),
+      notifyTelegram: true
+    })
+  });
+  const j = await r.json();
+  if (j.ok && j.pack) {
+    latestPublishPack = j.pack;
+    $('pubOut').textContent = JSON.stringify(j.pack, null, 2);
+  } else {
+    $('pubOut').textContent = JSON.stringify(j, null, 2);
+  }
+}
+
+function copyPackField(field) {
+  if (!latestPublishPack?.[field]) return;
+  navigator.clipboard?.writeText(latestPublishPack[field]);
 }
 </script>
 </body>

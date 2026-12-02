@@ -1122,6 +1122,56 @@ async function run() {
     console.log(`✓ Evolution & Synthesis [epoch=${cycJson.epoch}, verified=${cycJson.summary.verifiedCount}, synth+approve=${createdSkillId}, clientSync=${syncJson.counts?.models} models]`);
   }
 
+  // 41. Render Bridge Status + Durable Cron Schedule Manager (/v1/admin/schedules)
+  {
+    const rbRes = await api('/v1/admin/render/status');
+    assert.equal(rbRes.status, 200);
+    const rbJson = await rbRes.json();
+    assert.equal(typeof rbJson.renderBridge?.enabled, 'boolean');
+
+    const schedId = 'ci-cron-test';
+    const scCreate = await api('/v1/admin/schedules', {
+      body: {
+        id: schedId,
+        name: 'CI Evolve Tick',
+        taskType: 'evolve_cycle',
+        intervalMinutes: 60,
+        enabled: false,
+        notifyTelegram: false
+      }
+    });
+    assert.equal(scCreate.status, 200);
+    try {
+      const scRun = await api(`/v1/admin/schedules/${schedId}/run`, { method: 'POST', body: {} });
+      assert.equal(scRun.status, 200);
+      const scRunJ = await scRun.json();
+      assert.equal(scRunJ.ok, true);
+    } finally {
+      await api(`/v1/admin/schedules/${schedId}`, { method: 'DELETE' });
+    }
+    console.log(`✓ Render Bridge & Cron Scheduler [configured=${rbJson.renderBridge.configured}, schedule run-now OK]`);
+  }
+
+  // 42. Daily Novel Multi-Platform Publish-Prep Pack (Royal Road / ScribbleHub / Inkstone)
+  {
+    const pubRes = await api('/v1/admin/publish-prep', {
+      body: {
+        chapterNumber: 12,
+        title: 'Crossroads at Dusk',
+        content: 'The station lanterns flickered as Raman checked the switching lever.\n\nA cold wind carried the distant whistle down the dark valley.',
+        authorNote: 'Thanks for reading! Next chapter drops tomorrow.',
+        notifyTelegram: false
+      }
+    });
+    assert.equal(pubRes.status, 200);
+    const pubJ = await pubRes.json();
+    assert.equal(pubJ.ok, true);
+    assert.ok(pubJ.pack?.royalRoadHtml?.includes('<p>'), 'Missing Royal Road HTML');
+    assert.ok(pubJ.pack?.scribbleHubHtml?.length > 20, 'Missing ScribbleHub HTML');
+    assert.ok(pubJ.pack?.inkstoneText?.includes('switching lever'), 'Missing Inkstone text');
+    console.log(`✓ Novel Publish-Prep Pack [Ch ${pubJ.pack.chapterNumber}, tags=${(pubJ.pack.tags || []).length}, duration=${pubJ.pack.durationMs}ms]`);
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

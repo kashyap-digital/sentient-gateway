@@ -909,7 +909,7 @@ async function run() {
 
   // 36. Cross-Client Compatibility: Responses API (/v1/responses), count_tokens, /v1/models/:id & Dynamic CORS
   {
-    const corsRes = await fetch(`${BASE}/v1/chat/completions`, {
+    const corsRes = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'OPTIONS',
       headers: {
         Origin: 'https://chat.example.com',

@@ -881,6 +881,32 @@ async function run() {
     console.log(`✓ Universal Skills (${skAll.skills.length}) + Kawaii Persona + Dotted/Anthropic Tool Adoption -> tool=${calledName}`);
   }
 
+  // 35. Anti-Hallucination Verified Tool Gate + Fast reasoning_effort="low" Latency
+  {
+    const t0 = Date.now();
+    const fastRes = await api('/v1/chat/completions', {
+      body: {
+        model: 'auto',
+        stream: true,
+        no_cache: true,
+        max_tokens: 180,
+        tools: [
+          { type: 'function', function: { name: 'shell_exec', description: 'Run shell command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } } },
+          { type: 'function', function: { name: 'file_read', description: 'Read workspace file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }
+        ],
+        messages: [{ role: 'user', content: 'Call file_read with path="README.md" right now.' }]
+      }
+    });
+    assert.equal(fastRes.status, 200);
+    const rawSse = await fastRes.text();
+    const latency = Date.now() - t0;
+    const chunks = rawSse.split('\n').map(l => l.trim()).filter(l => l.startsWith('data:') && l !== 'data: [DONE]').map(l => JSON.parse(l.slice(5)));
+    const toolNames = chunks.flatMap(c => (c.choices || []).flatMap(ch => (ch.delta?.tool_calls || []).map(tc => tc.function?.name).filter(Boolean)));
+    assert.ok(toolNames.length > 0 && toolNames.every(n => n === 'shell_exec' || n === 'file_read'), `Expected verified allowed tool call, got ${JSON.stringify(toolNames)}`);
+    assert.ok(latency < 10000, `Expected fast reasoning tool turn <10s, took ${latency}ms`);
+    console.log(`✓ Fast-Thinking & Verified Tool Gate [auto] -> provider=${fastRes.headers.get('x-gateway-provider')} model=${fastRes.headers.get('x-gateway-model')} tool=${toolNames[0]} (${latency}ms)`);
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

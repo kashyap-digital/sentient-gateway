@@ -205,7 +205,30 @@ export const WEAK_TOOL_MODELS = new Set([
   'allam-2-7b',
   'liquid/lfm-3-1.7b:free',
   '@cf/mistral/mistral-7b-instruct-v0.2-lora',
-  '@cf/ibm-granite/granite-4.0-h-micro'
+  '@cf/ibm-granite/granite-4.0-h-micro',
+  'openai/gpt-oss-20b',
+  'openrouter/free'
+]);
+
+export const VERIFIED_TOOL_MODELS = new Set([
+  'groq:openai/gpt-oss-120b',
+  'groq:qwen/qwen3.8-27b',
+  'cohere:command-a-plus-05-2026',
+  'cohere:command-a-03-2025',
+  'workers_ai:@cf/openai/gpt-oss-120b',
+  'workers_ai:@cf/qwen/qwen3.8-27b',
+  'workers_ai:@cf/deepseek-ai/deepseek-v4.1-flash-1017',
+  'openrouter:nvidia/nemotron-3.5-super-vl:free',
+  'openrouter:nvidia/nemotron-3-ultra-550b-a55b:free',
+  'gemini:gemini-3.8-flash',
+  'gemini:gemini-2.5-flash',
+  'gemini:gemini-2.5-pro',
+  'puter:claude-opus-5-5',
+  'puter:claude-sonnet-5-5',
+  'puter:gpt-6-sol',
+  'xkiro:qwen/qwen3-coder-plus:free',
+  'xkiro:qwen/qwen3.8-max:free',
+  'nvidia:moonshotai/kimi-k3.1-pro'
 ]);
 
 export function getModelMaxContext(provider, model = '') {
@@ -248,6 +271,7 @@ export const PROVIDER_META = {
     envKey: null,
     bindingKey: 'AI',
     supportsTools: true,
+    supportsReasoningEffort: true,
     timeoutMs: 12000
   },
   workers_ai_image: {
@@ -262,6 +286,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://api.groq.com/openai/v1',
     envKey: 'GROQ_KEYS',
     supportsTools: true,
+    supportsReasoningEffort: true,
     timeoutMs: 10000
   },
   gemini: {
@@ -290,6 +315,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://openrouter.ai/api/v1',
     envKey: 'OPENROUTER_KEYS',
     supportsTools: true,
+    supportsReasoningEffort: true,
     timeoutMs: 14000,
     extraHeaders: {
       'HTTP-Referer': 'https://ai-gateway.workers.dev',

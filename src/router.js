@@ -7,6 +7,7 @@ import {
   AUDIO_CANDIDATES,
   TTS_CANDIDATES,
   WEAK_TOOL_MODELS,
+  VERIFIED_TOOL_MODELS,
   getModelMaxContext,
   getModelMaxInputTokens,
   isVisionModel
@@ -209,7 +210,7 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
       if (!base.some(m => m.provider === c.provider && m.model === c.model)) base.push(c);
     }
 
-    if (groupKey === 'coding' || groupKey === 'agent' || groupKey === 'assistant' || groupKey === 'text') {
+    if (!intent?.hasTools && (groupKey === 'coding' || groupKey === 'agent' || groupKey === 'assistant' || groupKey === 'text')) {
       for (const id of dyn.discoveredFreeModels?.xkiro?.slice(0, 2) || []) {
         if (!base.some(c => c.provider === 'xkiro' && c.model === id)) base.push({ provider: 'xkiro', model: id });
       }
@@ -222,7 +223,11 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
       ? base.filter(c => candidateMatchesIntent(c, intent))
       : base.filter(c => !isModelDead(c.provider, c.model));
 
-    const finalPool = filtered.length ? filtered : base.filter(c => !isModelDead(c.provider, c.model));
+    let finalPool = filtered.length ? filtered : base.filter(c => !isModelDead(c.provider, c.model));
+    if (intent?.hasTools) {
+      const verifiedPool = finalPool.filter(c => VERIFIED_TOOL_MODELS.has(`${c.provider}:${c.model}`));
+      if (verifiedPool.length) finalPool = verifiedPool;
+    }
 
     // Adaptive EWMA sort among candidates that have runtime latency telemetry
     const scored = finalPool.map((c, idx) => ({
@@ -412,7 +417,7 @@ export async function routeChatCompletion({
         // Feature #7: Automated 400 / 413 / 422 recovery
         if (!res.ok && (res.status === 400 || res.status === 413 || res.status === 422)) {
           const errStr = String(res.error || '').toLowerCase();
-          const isToolGenErr = res.status === 422 || /invalid tool generation|tool_use_failed/i.test(errStr);
+          const isToolGenErr = res.status === 422 || /invalid tool generation|tool_use_failed|hallucinated|malformed json arguments/i.test(errStr);
           if (isToolGenErr) {
             attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'failover_tool_gen' });
             break;
@@ -429,11 +434,16 @@ export async function routeChatCompletion({
             break;
           }
           const toolsUnsupported = /tools? (?:is|are) not supported|does not support (?:tools|function)|tool_choice|unknown field ['"]?tools/i.test(errStr);
-          if (!workingPayload._stripOptional || (toolsUnsupported && !workingPayload._polyfillTools)) {
+          const allowPolyfillRetry = toolsUnsupported && !workingPayload._polyfillTools && ((workingPayload.tools?.length || 0) <= 4 || workingPayload._allowPolyfill);
+          if (toolsUnsupported && !allowPolyfillRetry) {
+            attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'skip_non_tool_model' });
+            break;
+          }
+          if (!workingPayload._stripOptional || allowPolyfillRetry) {
             workingPayload = {
               ...workingPayload,
               _stripOptional: true,
-              ...(toolsUnsupported ? { _polyfillTools: true } : {})
+              ...(allowPolyfillRetry ? { _polyfillTools: true } : {})
             };
             const retryCtrl = new AbortController();
             const retryTimer = setTimeout(() => retryCtrl.abort(), candTimeout);

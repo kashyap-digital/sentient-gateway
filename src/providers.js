@@ -87,7 +87,7 @@ export function sanitizeToolSchema(schema, depth = 0, defs = null) {
 
 export function normalizeInputTools(rawTools) {
   if (!Array.isArray(rawTools) || !rawTools.length) {
-    return { tools: [], forwardMap: new Map(), reverseMap: new Map() };
+    return { tools: [], forwardMap: new Map(), reverseMap: new Map(), allowedNames: new Set(), normalizedLookup: new Map() };
   }
   const flat = [];
   for (const t of rawTools) {
@@ -107,6 +107,8 @@ export function normalizeInputTools(rawTools) {
 
   const forwardMap = new Map();
   const reverseMap = new Map();
+  const allowedNames = new Set();
+  const normalizedLookup = new Map();
   const usedSafeNames = new Set();
   const tools = [];
 
@@ -121,6 +123,9 @@ export function normalizeInputTools(rawTools) {
     usedSafeNames.add(safeName);
     forwardMap.set(origName, safeName);
     if (safeName !== origName) reverseMap.set(safeName, origName);
+    allowedNames.add(origName);
+    allowedNames.add(safeName);
+    normalizedLookup.set(origName.toLowerCase().replace(/[^a-z0-9]/g, ''), origName);
 
     tools.push({
       type: 'function',
@@ -131,7 +136,17 @@ export function normalizeInputTools(rawTools) {
       }
     });
   }
-  return { tools, forwardMap, reverseMap };
+  return { tools, forwardMap, reverseMap, allowedNames, normalizedLookup };
+}
+
+function resolveAllowedToolName(rawName, reverseMap, allowedNames, normalizedLookup) {
+  if (!rawName) return null;
+  const restored = reverseMap?.get(rawName) || String(rawName);
+  if (!allowedNames || allowedNames.size === 0) return restored;
+  if (allowedNames.has(restored)) return restored;
+  const fuzzyKey = restored.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (normalizedLookup?.has(fuzzyKey)) return normalizedLookup.get(fuzzyKey);
+  return null;
 }
 
 function normalizeToolChoice(choice, forwardMap, protocol = 'openai') {
@@ -257,27 +272,50 @@ function extractTextToolCalls(text, reverseMap = null) {
   return { calls: parsedCalls, cleanedText };
 }
 
-export function normalizeToolCallsInResponse(oai, reverseMap = null, hasTools = true) {
+export function normalizeToolCallsInResponse(oai, reverseMap = null, hasTools = true, toolCtx = null) {
   const choice = oai?.choices?.[0];
   const msg = choice?.message;
   if (!msg) return oai;
 
-  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
-    const remapped = msg.tool_calls.map(tc => {
+  const allowedNames = toolCtx?.allowedNames;
+  const normalizedLookup = toolCtx?.normalizedLookup;
+
+  const validateCalls = (calls) => {
+    const out = [];
+    for (const tc of calls) {
       const rawName = tc?.function?.name || tc?.name;
-      const mapped = reverseMap && rawName && reverseMap.has(rawName) ? reverseMap.get(rawName) : rawName;
-      if (!mapped || mapped === rawName) return tc;
-      return { ...tc, function: { ...(tc.function || {}), name: mapped } };
-    });
+      const validName = resolveAllowedToolName(rawName, reverseMap, allowedNames, normalizedLookup);
+      if (allowedNames?.size && !validName) {
+        return { error: `Hallucinated unknown tool "${rawName}"` };
+      }
+      let argsStr = tc?.function?.arguments;
+      if (typeof argsStr === 'string' && argsStr.trim()) {
+        try { JSON.parse(argsStr); } catch {
+          return { error: `Malformed JSON arguments for tool "${validName || rawName}"` };
+        }
+      }
+      out.push({
+        ...tc,
+        function: { ...(tc.function || {}), name: validName || rawName }
+      });
+    }
+    return { calls: out };
+  };
+
+  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+    const res = validateCalls(msg.tool_calls);
+    if (res.error) return { _hallucinatedToolError: res.error, raw: oai };
     return {
       ...oai,
-      choices: [{ ...choice, message: { ...msg, tool_calls: remapped } }]
+      choices: [{ ...choice, message: { ...msg, tool_calls: res.calls } }]
     };
   }
 
   if (!hasTools || typeof msg.content !== 'string') return oai;
   const { calls, cleanedText } = extractTextToolCalls(msg.content, reverseMap);
   if (!calls.length) return oai;
+  const res = validateCalls(calls);
+  if (res.error) return { _hallucinatedToolError: res.error, raw: oai };
   return {
     ...oai,
     choices: [{
@@ -285,7 +323,7 @@ export function normalizeToolCallsInResponse(oai, reverseMap = null, hasTools = 
       message: {
         ...msg,
         content: cleanedText || null,
-        tool_calls: calls
+        tool_calls: res.calls
       },
       finish_reason: 'tool_calls'
     }]
@@ -461,6 +499,15 @@ export function sanitizeOpenAIPayload(payload, model, providerMeta, toolCtx = nu
     if (payload.top_p !== undefined) out.top_p = payload.top_p;
     if (payload.stop !== undefined) out.stop = payload.stop;
     if (payload.response_format !== undefined) out.response_format = payload.response_format;
+    if (payload.reasoning_effort !== undefined) {
+      out.reasoning_effort = payload.reasoning_effort;
+    } else if (
+      ctxTools.tools.length > 0 &&
+      providerMeta.supportsReasoningEffort &&
+      /(gpt-oss|qwen3|deepseek)/i.test(model)
+    ) {
+      out.reasoning_effort = 'low';
+    }
   }
 
   if (!usePolyfill && ctxTools.tools.length) {
@@ -617,6 +664,24 @@ function geminiToOpenAIResponse(gem, model, reverseMap = null) {
   };
 }
 
+async function readWithKeepalive(reader, readState, encoder, controller) {
+  while (true) {
+    if (!readState.pending) readState.pending = reader.read();
+    let hbTimer;
+    const hb = new Promise(resolve => { hbTimer = setTimeout(() => resolve({ heartbeat: true }), 6000); });
+    const next = await Promise.race([
+      readState.pending.then(res => { clearTimeout(hbTimer); return res; }, err => { clearTimeout(hbTimer); throw err; }),
+      hb
+    ]);
+    if (next?.heartbeat) {
+      controller.enqueue(encoder.encode(': keepalive\n\n'));
+      continue;
+    }
+    readState.pending = null;
+    return next;
+  }
+}
+
 function geminiSSEToOpenAISSE(gemReadable, model, reverseMap = null) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -628,9 +693,10 @@ function geminiSSEToOpenAISSE(gemReadable, model, reverseMap = null) {
   return new ReadableStream({
     async start(controller) {
       const reader = gemReadable.getReader();
+      const readState = { pending: null };
       try {
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await readWithKeepalive(reader, readState, encoder, controller);
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
@@ -1071,6 +1137,19 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
     }
     const normalized = normalizeOpenAISSEChunk(obj, state);
     if (normalized) {
+      if (!hasValidChunk && opts.allowedNames?.size) {
+        const emittedCalls = (normalized.choices || []).flatMap(ch => ch.delta?.tool_calls || []);
+        for (const tc of emittedCalls) {
+          if (tc.function?.name) {
+            const valid = resolveAllowedToolName(tc.function.name, opts.reverseMap, opts.allowedNames, opts.normalizedLookup);
+            if (!valid) {
+              preflightError = `Hallucinated unknown tool "${tc.function.name}"`;
+              return;
+            }
+            tc.function.name = valid;
+          }
+        }
+      }
       hasValidChunk = true;
       emitFn(`data: ${JSON.stringify(normalized)}\n\n`);
     }
@@ -1103,7 +1182,7 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
   if (preflightError) {
     try { await reader.cancel(); } catch {}
     const msg = String(preflightError).slice(0, 220);
-    const isToolGenErr = /invalid tool generation|tool_use_failed/i.test(msg);
+    const isToolGenErr = /invalid tool generation|tool_use_failed|hallucinated unknown tool/i.test(msg);
     return { ok: false, status: isToolGenErr ? 422 : 502, error: `${providerName} stream error: ${msg}` };
   }
 
@@ -1123,8 +1202,9 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
           controller.close();
           return;
         }
+        const readState = { pending: null };
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await readWithKeepalive(reader, readState, encoder, controller);
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
@@ -1370,10 +1450,11 @@ function puterStreamToOpenAISSE(upstreamReadable, model, reverseMap = null) {
   return new ReadableStream({
     async start(controller) {
       reader = upstreamReadable.getReader();
+      const readState = { pending: null };
       let buffer = '';
       try {
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await readWithKeepalive(reader, readState, encoder, controller);
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
@@ -1502,12 +1583,16 @@ export async function callPuterChat({ model, key, payload, signal, toolCtx = nul
 
   const result = json.result !== undefined ? json.result : json;
 
+  const normPuter = normalizeToolCallsInResponse(puterToOpenAIResponse(result, model), ctxTools.reverseMap, ctxTools.tools.length > 0, ctxTools);
+  if (normPuter._hallucinatedToolError) {
+    return { ok: false, status: 422, error: `Puter: ${normPuter._hallucinatedToolError}`, headers: res.headers };
+  }
   return {
     ok: true,
     status: 200,
     stream: false,
     headers: res.headers,
-    json: normalizeToolCallsInResponse(puterToOpenAIResponse(result, model), ctxTools.reverseMap, ctxTools.tools.length > 0)
+    json: normPuter
   };
 }
 
@@ -1516,7 +1601,12 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
   if (!meta) throw new Error(`Unknown provider: ${provider}`);
   const toolCtx = normalizeInputTools(payload.tools);
   const hasTools = toolCtx.tools.length > 0;
-  const sseOpts = { hasTools, reverseMap: toolCtx.reverseMap };
+  const sseOpts = {
+    hasTools,
+    reverseMap: toolCtx.reverseMap,
+    allowedNames: toolCtx.allowedNames,
+    normalizedLookup: toolCtx.normalizedLookup
+  };
 
   if (meta.protocol === 'puter') {
     return await callPuterChat({ model, key, payload, signal, toolCtx });
@@ -1552,7 +1642,9 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
         };
       }
       if (out?.choices) {
-        return { ok: true, status: 200, stream: false, json: normalizeToolCallsInResponse(out, toolCtx.reverseMap, hasTools) };
+        const normWai = normalizeToolCallsInResponse(out, toolCtx.reverseMap, hasTools, toolCtx);
+        if (normWai._hallucinatedToolError) return { ok: false, status: 422, error: normWai._hallucinatedToolError };
+        return { ok: true, status: 200, stream: false, json: normWai };
       }
       const toolCalls = Array.isArray(out?.tool_calls)
         ? out.tool_calls.map(tc => {
@@ -1622,12 +1714,16 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
     }
 
     const gemJson = await res.json();
+    const gemResp = normalizeToolCallsInResponse(geminiToOpenAIResponse(gemJson, model, toolCtx.reverseMap), toolCtx.reverseMap, hasTools, toolCtx);
+    if (gemResp._hallucinatedToolError) {
+      return { ok: false, status: 422, error: `Gemini: ${gemResp._hallucinatedToolError}`, headers: res.headers };
+    }
     return {
       ok: true,
       status: 200,
       stream: false,
       headers: res.headers,
-      json: geminiToOpenAIResponse(gemJson, model, toolCtx.reverseMap)
+      json: gemResp
     };
   }
 
@@ -1696,7 +1792,10 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
       headers: res.headers
     };
   }
-  const json = normalizeToolCallsInResponse(parsedJson, toolCtx.reverseMap, hasTools);
+  const json = normalizeToolCallsInResponse(parsedJson, toolCtx.reverseMap, hasTools, toolCtx);
+  if (json._hallucinatedToolError) {
+    return { ok: false, status: 422, error: `${provider}: ${json._hallucinatedToolError}`, headers: res.headers };
+  }
   return {
     ok: true,
     status: 200,

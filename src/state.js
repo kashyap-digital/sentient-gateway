@@ -236,8 +236,8 @@ export function markKeyResult(provider, index, { ok, status, error, latencyMs, r
   if (PROVIDER_META[provider]?.bindingKey && status !== 429) {
     return;
   }
-  // 400/413/404/410 are payload/model-level errors, not key-wide outages
-  if (status === 400 || status === 413 || status === 404 || status === 410) {
+  // 400/413/404/410/422 are payload/model-level errors, not key-wide outages
+  if (status === 400 || status === 413 || status === 404 || status === 410 || status === 422) {
     return;
   }
 
@@ -578,19 +578,31 @@ function constantTimeStrEq(a, b) {
   return diff === 0;
 }
 
-export function verifyClientToken(candidate, env) {
+export async function verifyClientToken(candidate, env) {
   const master = env?.GATEWAY_TOKEN;
   if (!master || !candidate) return { ok: false };
   if (constantTimeStrEq(candidate, master)) {
     return { ok: true, isAdmin: true, id: 'master', label: 'Master Token', allowedGroups: null };
   }
 
-  let matched = null;
-  for (const [tokKey, meta] of Object.entries(virtualTokens)) {
-    if (constantTimeStrEq(candidate, tokKey)) {
-      matched = meta;
-      break;
+  const findMatch = () => {
+    for (const [tokKey, meta] of Object.entries(virtualTokens)) {
+      if (constantTimeStrEq(candidate, tokKey)) return meta;
     }
+    return null;
+  };
+
+  let matched = findMatch();
+  // Newly created virtual tokens in another CF isolate may not yet be in this isolate's 5-min cache
+  if (!matched && candidate.startsWith('gw_v1_') && env?.GATEWAY_KV) {
+    try {
+      noteKvRead(1);
+      const kvTok = await env.GATEWAY_KV.get('tokens:v1', 'json');
+      if (kvTok && typeof kvTok === 'object') {
+        virtualTokens = { ...virtualTokens, ...kvTok };
+        matched = findMatch();
+      }
+    } catch {}
   }
   if (!matched || matched.revoked) return { ok: false };
 

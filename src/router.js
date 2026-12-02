@@ -347,9 +347,9 @@ export async function routeChatCompletion({
     const v = Number(env?.[name]);
     return Number.isFinite(v) && v > 0 ? v : fallback;
   };
-  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', 25000);
-  const streamTtfbPer10k = numEnv('STREAM_TTFB_MS_PER_10K_TOKENS', 2000);
-  const streamTtfbMax = numEnv('STREAM_TTFB_MAX_MS', 60000);
+  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', 12000);
+  const streamTtfbPer10k = numEnv('STREAM_TTFB_MS_PER_10K_TOKENS', 1500);
+  const streamTtfbMax = numEnv('STREAM_TTFB_MAX_MS', 25000);
   const streamTtfbBudget = Math.min(
     timeoutMs * 2,
     Math.min(streamTtfbBase + Math.ceil(estTokens / 10000) * streamTtfbPer10k, streamTtfbMax)
@@ -409,9 +409,14 @@ export async function routeChatCompletion({
         clearTimeout(timer);
         let latencyMs = Date.now() - startedAt;
 
-        // Feature #7: Automated 400 / 413 recovery
-        if (!res.ok && (res.status === 400 || res.status === 413)) {
+        // Feature #7: Automated 400 / 413 / 422 recovery
+        if (!res.ok && (res.status === 400 || res.status === 413 || res.status === 422)) {
           const errStr = String(res.error || '').toLowerCase();
+          const isToolGenErr = res.status === 422 || /invalid tool generation|tool_use_failed/i.test(errStr);
+          if (isToolGenErr) {
+            attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'failover_tool_gen' });
+            break;
+          }
           const isRateOrIpmLimit = /itpm|tokens per minute|rate|classic api|payload too large/i.test(errStr);
           const isTrueContextLimit = /context length|maximum context|exceeds the context|context_length_exceeded/i.test(errStr);
           if (isTrueContextLimit && !isRateOrIpmLimit) {
@@ -423,8 +428,13 @@ export async function routeChatCompletion({
             attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'failover_itpm_limit' });
             break;
           }
-          if (!workingPayload._stripOptional) {
-            workingPayload = { ...workingPayload, _stripOptional: true };
+          const toolsUnsupported = /tools? (?:is|are) not supported|does not support (?:tools|function)|tool_choice|unknown field ['"]?tools/i.test(errStr);
+          if (!workingPayload._stripOptional || (toolsUnsupported && !workingPayload._polyfillTools)) {
+            workingPayload = {
+              ...workingPayload,
+              _stripOptional: true,
+              ...(toolsUnsupported ? { _polyfillTools: true } : {})
+            };
             const retryCtrl = new AbortController();
             const retryTimer = setTimeout(() => retryCtrl.abort(), candTimeout);
             const retryStart = Date.now();

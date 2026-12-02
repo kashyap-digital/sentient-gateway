@@ -1,4 +1,13 @@
-import { GROUPS, MODEL_ALIASES, getModelMaxContext } from './config.js';
+import {
+  GROUPS,
+  MODEL_ALIASES,
+  VISION_CANDIDATES,
+  EMBEDDING_CANDIDATES,
+  AUDIO_CANDIDATES,
+  TTS_CANDIDATES,
+  PROVIDER_META,
+  getModelMaxContext
+} from './config.js';
 import {
   getStatusSnapshot,
   getDynamicCatalog,
@@ -70,6 +79,9 @@ import {
   hydrateSkillsAndMcpsFromKV,
   listSkills,
   getSkill,
+  detectSkill,
+  getPersonaConfig,
+  savePersonaConfig,
   saveSkill,
   deleteSkill,
   listRemoteMcps,
@@ -81,7 +93,7 @@ import { runGatewayAgentLoop } from './agent.js';
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, x-session-id, x-opencode-session, x-no-redact, x-gateway-skill, x-gateway-race'
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, x-session-id, x-opencode-session, x-no-redact, x-gateway-skill, x-gateway-persona, x-gateway-race'
 };
 
 function fnv1a(str) {
@@ -200,12 +212,12 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function authenticateRequest(request, env) {
+async function authenticateRequest(request, env) {
   const auth = request.headers.get('authorization') || '';
   const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
   const xApiKey = (request.headers.get('x-api-key') || '').trim();
   const token = bearer || xApiKey;
-  return verifyClientToken(token, env);
+  return await verifyClientToken(token, env);
 }
 
 // PHASE 8: Generates a self-contained restorer that rebuilds the whole local project
@@ -302,79 +314,65 @@ function buildModelsList() {
   const items = [];
   const seen = new Set();
 
+  const pushModel = (provider, model, extra = {}) => {
+    if (!provider || !model) return;
+    const id = `${provider}:${model}`;
+    if (seen.has(id) || isModelDead(provider, model)) return;
+    seen.add(id);
+    items.push({
+      id,
+      object: 'model',
+      created,
+      owned_by: provider,
+      provider_label: PROVIDER_META[provider]?.label || provider,
+      context_length: getModelMaxContext(provider, model),
+      max_output_tokens: extra.max_output_tokens || 8192,
+      ...extra
+    });
+  };
+
+  // Only expose 'auto' as a smart router mode (no manual group clutter in model pickers)
   items.push({
     id: 'auto',
     object: 'model',
     created,
     owned_by: 'gateway-auto',
-    description: 'Smart Auto-Router — automatically switches between coding, agent, assistant, text, and vision per query.',
+    description: 'Smart Auto-Router — automatically selects the optimal free model, tools, and skills per query.',
     section: 'Auto Mode',
     context_length: 128000,
     max_output_tokens: 16384
   });
   seen.add('auto');
 
+  // List all free curated chat/coding/reasoning/vision/media models across every provider
   for (const [groupId, group] of Object.entries(GROUPS)) {
-    items.push({
-      id: groupId,
-      object: 'model',
-      created,
-      owned_by: `gateway-group:${groupId}`,
-      description: group.description,
-      section: group.title,
-      context_length: 128000,
-      max_output_tokens: group.defaultMaxTokens || 8192
-    });
-    seen.add(groupId);
-
     const { candidates } = resolveCandidates(groupId, groupId);
     for (const c of candidates) {
-      const id = `${c.provider}:${c.model}`;
-      if (seen.has(id) || isModelDead(c.provider, c.model)) continue;
-      seen.add(id);
-      items.push({
-        id,
-        object: 'model',
-        created,
-        owned_by: c.provider,
-        group: groupId,
-        context_length: getModelMaxContext(c.provider, c.model),
+      pushModel(c.provider, c.model, {
+        modality: groupId === 'pics' ? 'image' : (groupId === 'video' ? 'video' : 'chat'),
         max_output_tokens: group.defaultMaxTokens || 8192
       });
     }
   }
+  for (const c of VISION_CANDIDATES) pushModel(c.provider, c.model, { modality: 'vision' });
+  for (const c of EMBEDDING_CANDIDATES) pushModel(c.provider, c.model, { modality: 'embeddings', max_output_tokens: 0 });
+  for (const c of AUDIO_CANDIDATES) pushModel(c.provider, c.model, { modality: 'audio', max_output_tokens: 0 });
+  for (const c of TTS_CANDIDATES) pushModel(c.provider, c.model, { modality: 'tts', max_output_tokens: 0 });
 
+  // List all dynamically synced free models across every connected provider
   const dyn = getDynamicCatalog();
-  for (const m of dyn.discoveredFreeModels?.openrouter || []) {
-    const id = `openrouter:${m}`;
-    if (!seen.has(id) && !isModelDead('openrouter', m)) {
-      seen.add(id);
-      items.push({ id, object: 'model', created, owned_by: 'openrouter', group: 'dynamic-free' });
+  for (const [prov, models] of Object.entries(dyn.liveProviderModels || {})) {
+    for (const m of models || []) {
+      pushModel(prov, m, { modality: 'chat' });
     }
   }
-  for (const m of dyn.discoveredFreeModels?.xkiro || []) {
-    const id = `xkiro:${m}`;
-    if (!seen.has(id) && !isModelDead('xkiro', m)) {
-      seen.add(id);
-      items.push({ id, object: 'model', created, owned_by: 'xkiro', group: 'dynamic-free' });
-    }
-  }
-  // PHASE 7: Puter.js frontier models (curated top of a public 957-model catalogue)
-  const puterModels = dyn.puterModels || [];
-  for (const m of puterModels.slice(0, 80)) {
-    const id = `puter:${m}`;
-    if (!seen.has(id) && !isModelDead('puter', m)) {
-      seen.add(id);
-      items.push({ id, object: 'model', created, owned_by: 'puter', group: 'dynamic-free', description: 'Puter.js (User-Pays AI)' });
-    }
-  }
+  for (const m of dyn.discoveredFreeModels?.openrouter || []) pushModel('openrouter', m, { modality: 'chat' });
+  for (const m of dyn.discoveredFreeModels?.xkiro || []) pushModel('xkiro', m, { modality: 'chat' });
+  for (const m of dyn.discoveredFreeModels?.github || []) pushModel('github', m, { modality: 'chat' });
 
-  for (const sk of listSkills()) {
-    const id = `skill:${sk.id}`;
-    if (!seen.has(id)) {
-      seen.add(id);
-      items.push({ id, object: 'model', created, owned_by: 'gateway-skill', group: sk.group, description: sk.description });
-    }
+  // Puter.js free frontier catalog
+  for (const m of (dyn.puterModels || []).slice(0, 150)) {
+    pushModel('puter', m, { modality: 'chat', description: 'Puter.js (User-Pays Free AI)' });
   }
 
   return { object: 'list', data: items };
@@ -382,21 +380,54 @@ function buildModelsList() {
 
 function applySkillToPayload(request, body, forcedGroup) {
   const modelStr = String(body?.model || '');
-  const skillId = body?.skill
+  const explicitSkillId = body?.skill
     || request.headers.get('x-gateway-skill')
     || (modelStr.startsWith('skill:') ? modelStr.slice(6) : null);
-  if (!skillId) return { body, forcedGroup, activeSkill: null };
-  const skill = getSkill(skillId);
-  if (!skill) return { body, forcedGroup, activeSkill: null };
+  const explicitSkill = explicitSkillId ? getSkill(explicitSkillId) : null;
 
-  const messages = [
-    { role: 'system', content: `[Active Skill: ${skill.name}]\n${skill.systemPrompt}` },
-    ...(body.messages || [])
-  ];
+  const pCfg = getPersonaConfig();
+  const hasTools = Array.isArray(body?.tools) && body.tools.length > 0;
+  const rfType = body?.response_format?.type;
+  const wantsJson = rfType === 'json_object' || rfType === 'json_schema';
+  const reqPersonaRaw = body?.persona ?? request.headers.get('x-gateway-persona');
+  const reqPersona = reqPersonaRaw !== undefined && reqPersonaRaw !== null
+    ? String(reqPersonaRaw).trim().toLowerCase()
+    : (pCfg.defaultPersona || 'off');
+
+  const isShortProbe = body?.max_tokens !== undefined && Number(body.max_tokens) <= 100;
+  const applyKawaii = (reqPersona === 'kawaii' && explicitSkill?.id !== 'kawaii') && (
+    Boolean(reqPersonaRaw && reqPersonaRaw.toLowerCase() === 'kawaii') ||
+    (!hasTools && !wantsJson && !isShortProbe)
+  );
+
+  const detectedSkill = (!explicitSkill && pCfg.autoSkills && !wantsJson && !isShortProbe)
+    ? detectSkill(body.messages)
+    : null;
+  const activeSkill = explicitSkill || detectedSkill;
+
+  const injectedSys = [];
+  if (applyKawaii) {
+    const kw = getSkill('kawaii');
+    if (kw?.systemPrompt) {
+      injectedSys.push({ role: 'system', content: `[Persona: ${kw.name}]\n${kw.systemPrompt}` });
+    }
+  }
+  if (activeSkill?.systemPrompt) {
+    injectedSys.push({ role: 'system', content: `[Active Skill: ${activeSkill.name}]\n${activeSkill.systemPrompt}` });
+  }
+
+  const nextModel = modelStr.startsWith('skill:') && explicitSkill
+    ? (forcedGroup || explicitSkill.group || 'auto')
+    : body.model;
+  const nextForcedGroup = modelStr.startsWith('skill:') && explicitSkill
+    ? (forcedGroup || explicitSkill.group)
+    : forcedGroup;
+
   return {
-    body: { ...body, model: forcedGroup || skill.group, messages },
-    forcedGroup: forcedGroup || skill.group,
-    activeSkill: skill.id
+    body: injectedSys.length ? { ...body, model: nextModel, messages: [...injectedSys, ...(body.messages || [])] } : { ...body, model: nextModel },
+    forcedGroup: nextForcedGroup,
+    activeSkill: activeSkill?.id || null,
+    activePersona: (applyKawaii || explicitSkill?.id === 'kawaii') ? 'kawaii' : 'off'
   };
 }
 
@@ -512,6 +543,8 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     'X-Gateway-Quota-Saved': String(result.quotaSavedTokens || 0),
     'X-Gateway-Redacted': String(result.redactedCount || 0),
     'X-Gateway-Loop-Guard': result.loopDetected ? 'TRIGGERED' : 'OK',
+    'X-Gateway-Skill': skilled.activeSkill || 'none',
+    'X-Gateway-Persona': skilled.activePersona || 'off',
     ...CORS_HEADERS
   };
 
@@ -889,7 +922,7 @@ export default {
     }
 
     const clientIP = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
-    const authCtx = authenticateRequest(request, env);
+    const authCtx = await authenticateRequest(request, env);
     if (!authCtx.ok) {
       if (authCtx.rateLimited) {
         recordSecurityAudit({ ip: clientIP, action: 'rate_limited', endpoint: path, severity: 'warning' });
@@ -1115,6 +1148,15 @@ export default {
       // PHASE 9: KV usage — Cloudflare free tier is 100k reads / 1k writes per day.
       if (request.method === 'GET' && path === '/v1/admin/kv-usage') {
         return jsonResponse({ ok: true, kv: getKvUsage() });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/persona') {
+        return jsonResponse({ ok: true, persona: getPersonaConfig() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/persona') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const persona = await savePersonaConfig(env, body);
+        return jsonResponse({ ok: true, persona });
       }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.

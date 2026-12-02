@@ -12,6 +12,26 @@ export function sanitizeToolSchema(schema, depth = 0, defs = null) {
     }
   }
 
+  // Merge simple allOf intersections (common in Zod/MCP tool schemas) before sanitizing
+  if (Array.isArray(schema.allOf) && schema.allOf.length) {
+    const merged = { ...schema };
+    delete merged.allOf;
+    const props = { ...(merged.properties || {}) };
+    const req = new Set(Array.isArray(merged.required) ? merged.required : []);
+    for (const part of schema.allOf) {
+      const cleanPart = sanitizeToolSchema(part, depth + 1, activeDefs);
+      if (cleanPart.properties) Object.assign(props, cleanPart.properties);
+      if (Array.isArray(cleanPart.required)) cleanPart.required.forEach(r => req.add(r));
+      if (!merged.type && cleanPart.type) merged.type = cleanPart.type;
+    }
+    if (Object.keys(props).length) {
+      merged.type = merged.type || 'object';
+      merged.properties = props;
+    }
+    if (req.size) merged.required = [...req];
+    return sanitizeToolSchema(merged, depth + 1, activeDefs);
+  }
+
   // Flatten simple nullable anyOf / oneOf: [{type:'string'},{type:'null'}] -> {type:'string'}
   const union = schema.anyOf || schema.oneOf;
   if (Array.isArray(union) && union.length) {
@@ -23,11 +43,20 @@ export function sanitizeToolSchema(schema, depth = 0, defs = null) {
     }
   }
 
-  const STRIP_KEYS = new Set(['$schema', '$id', '$comment', '$defs', 'definitions', '$ref', 'additionalProperties', 'strict', 'propertyNames', 'examples', 'default']);
+  const STRIP_KEYS = new Set([
+    '$schema', '$id', '$comment', '$defs', 'definitions', '$ref',
+    'additionalProperties', 'strict', 'propertyNames', 'examples', 'default',
+    'allOf', 'not', 'if', 'then', 'else', 'dependentRequired', 'dependentSchemas',
+    'patternProperties', 'dependencies', 'readOnly', 'writeOnly', 'deprecated',
+    'title', 'contentEncoding', 'contentMediaType'
+  ]);
   const out = {};
   for (const [k, v] of Object.entries(schema)) {
     if (STRIP_KEYS.has(k)) continue;
-    if (k === 'type' && Array.isArray(v)) {
+    if (k === 'const') {
+      out.enum = [v];
+      if (!out.type) out.type = typeof v === 'number' ? 'number' : (typeof v === 'boolean' ? 'boolean' : 'string');
+    } else if (k === 'type' && Array.isArray(v)) {
       const nonNullType = v.find(t => t && t !== 'null');
       out.type = nonNullType || 'string';
     } else if (k === 'properties' && v && typeof v === 'object') {
@@ -37,57 +66,218 @@ export function sanitizeToolSchema(schema, depth = 0, defs = null) {
       }
     } else if (k === 'items' && v && typeof v === 'object') {
       out.items = sanitizeToolSchema(v, depth + 1, activeDefs);
+    } else if (k === 'enum' && Array.isArray(v)) {
+      if (v.length > 0) out.enum = v;
     } else {
       out[k] = v;
     }
   }
   if (!out.type && out.properties) out.type = 'object';
+  if (out.type === 'object') {
+    if (!out.properties || typeof out.properties !== 'object') out.properties = {};
+    if (Array.isArray(out.required)) {
+      out.required = out.required.filter(r => Object.prototype.hasOwnProperty.call(out.properties, r));
+      if (!out.required.length) delete out.required;
+    }
+  } else if (Array.isArray(out.required)) {
+    delete out.required;
+  }
   return out;
 }
 
-export function normalizeToolCallsInResponse(oai) {
-  const choice = oai?.choices?.[0];
-  const msg = choice?.message;
-  if (!msg || (Array.isArray(msg.tool_calls) && msg.tool_calls.length) || typeof msg.content !== 'string') {
-    return oai;
+export function normalizeInputTools(rawTools) {
+  if (!Array.isArray(rawTools) || !rawTools.length) {
+    return { tools: [], forwardMap: new Map(), reverseMap: new Map() };
   }
-
-  const xmlMatches = [...msg.content.matchAll(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi)];
-  const fnTagMatches = [...msg.content.matchAll(/<function=([a-zA-Z0-9_.-]+)>\s*([\s\S]*?)\s*<\/function>/gi)];
-  if (!xmlMatches.length && !fnTagMatches.length) return oai;
-
-  const parsedCalls = [];
-  for (const m of xmlMatches) {
-    try {
-      const obj = JSON.parse(m[1]);
-      if (obj?.name) {
-        parsedCalls.push({
-          id: `call_${Math.random().toString(36).slice(2, 10)}`,
-          type: 'function',
-          function: {
-            name: String(obj.name),
-            arguments: typeof obj.arguments === 'string' ? obj.arguments : JSON.stringify(obj.arguments || obj.input || {})
-          }
-        });
+  const flat = [];
+  for (const t of rawTools) {
+    if (!t || typeof t !== 'object') continue;
+    if (Array.isArray(t.functionDeclarations)) {
+      for (const fd of t.functionDeclarations) {
+        if (fd?.name) flat.push({ name: fd.name, description: fd.description || '', parameters: fd.parameters });
       }
-    } catch {}
+      continue;
+    }
+    if (t.type === 'function' && t.function?.name) {
+      flat.push({ name: t.function.name, description: t.function.description || '', parameters: t.function.parameters });
+    } else if (t.name) {
+      flat.push({ name: t.name, description: t.description || '', parameters: t.parameters || t.input_schema || t.inputSchema });
+    }
   }
-  for (const m of fnTagMatches) {
+
+  const forwardMap = new Map();
+  const reverseMap = new Map();
+  const usedSafeNames = new Set();
+  const tools = [];
+
+  for (const item of flat) {
+    const origName = String(item.name);
+    let safeBase = origName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'tool';
+    let safeName = safeBase;
+    let suffix = 2;
+    while (usedSafeNames.has(safeName)) {
+      safeName = `${safeBase.slice(0, 56)}_${suffix++}`;
+    }
+    usedSafeNames.add(safeName);
+    forwardMap.set(origName, safeName);
+    if (safeName !== origName) reverseMap.set(safeName, origName);
+
+    tools.push({
+      type: 'function',
+      function: {
+        name: safeName,
+        description: String(item.description || '').slice(0, 1024),
+        parameters: sanitizeToolSchema(item.parameters)
+      }
+    });
+  }
+  return { tools, forwardMap, reverseMap };
+}
+
+function normalizeToolChoice(choice, forwardMap, protocol = 'openai') {
+  if (choice === undefined || choice === null) return undefined;
+  const mapName = (n) => (forwardMap?.get(n) || String(n || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64));
+  if (protocol === 'gemini') {
+    if (choice === 'none' || choice?.type === 'none') return { functionCallingConfig: { mode: 'NONE' } };
+    if (choice === 'required' || choice === 'any' || choice?.type === 'any') return { functionCallingConfig: { mode: 'ANY' } };
+    if (choice?.type === 'function' && choice.function?.name) {
+      return { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [mapName(choice.function.name)] } };
+    }
+    if (choice?.type === 'tool' && choice.name) {
+      return { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [mapName(choice.name)] } };
+    }
+    return { functionCallingConfig: { mode: 'AUTO' } };
+  }
+  if (typeof choice === 'string') {
+    if (choice === 'any') return 'required';
+    return choice;
+  }
+  if (choice.type === 'any') return 'required';
+  if (choice.type === 'auto') return 'auto';
+  if (choice.type === 'none') return 'none';
+  if (choice.type === 'tool' && choice.name) {
+    return { type: 'function', function: { name: mapName(choice.name) } };
+  }
+  if (choice.type === 'function' && choice.function?.name) {
+    return { type: 'function', function: { name: mapName(choice.function.name) } };
+  }
+  return choice;
+}
+
+function buildToolPolyfillMessages(messages, normalizedTools) {
+  if (!Array.isArray(normalizedTools) || !normalizedTools.length) return messages;
+  const specs = normalizedTools.slice(0, 60).map(t => {
+    const props = Object.keys(t.function.parameters?.properties || {});
+    const req = new Set(t.function.parameters?.required || []);
+    const sig = props.map(p => (req.has(p) ? p : `${p}?`)).join(', ');
+    return `- ${t.function.name}(${sig}): ${String(t.function.description || '').slice(0, 120)}`;
+  }).join('\n');
+  const instruction = {
+    role: 'system',
+    content: [
+      '[Universal Tool Calling Protocol]',
+      'When you need to call a tool, respond ONLY with one or more XML tags formatted strictly like:',
+      '<tool_call>{"name":"TOOL_NAME","arguments":{"param":"value"}}</tool_call>',
+      'Available tools:',
+      specs
+    ].join('\n')
+  };
+  return [instruction, ...(messages || [])];
+}
+
+function extractTextToolCalls(text, reverseMap = null) {
+  if (typeof text !== 'string' || !text.trim()) return { calls: [], cleanedText: text || '' };
+  const restore = (n) => (reverseMap?.get(n) || String(n));
+  const parsedCalls = [];
+
+  const pushObj = (obj) => {
+    if (Array.isArray(obj)) {
+      for (const item of obj) pushObj(item);
+      return;
+    }
+    if (obj && typeof obj === 'object' && obj.name) {
+      const argsVal = obj.arguments !== undefined ? obj.arguments : (obj.input !== undefined ? obj.input : (obj.parameters || {}));
+      parsedCalls.push({
+        id: `call_${Math.random().toString(36).slice(2, 10)}`,
+        type: 'function',
+        function: {
+          name: restore(String(obj.name)),
+          arguments: typeof argsVal === 'string' ? argsVal : JSON.stringify(argsVal || {})
+        }
+      });
+    }
+  };
+
+  for (const m of text.matchAll(/<(?:tool_call|tools)>\s*([\s\S]*?)\s*<\/(?:tool_call|tools)>/gi)) {
+    const inner = m[1].trim();
+    try {
+      pushObj(JSON.parse(inner));
+    } catch {
+      // Some models emit newline-delimited JSON objects inside <tools>...</tools>
+      for (const line of inner.split('\n')) {
+        const t = line.trim();
+        if (t.startsWith('{')) { try { pushObj(JSON.parse(t)); } catch {} }
+      }
+    }
+  }
+  for (const m of text.matchAll(/<function=([a-zA-Z0-9_.:-]+)>\s*([\s\S]*?)\s*<\/function>/gi)) {
     parsedCalls.push({
       id: `call_${Math.random().toString(36).slice(2, 10)}`,
       type: 'function',
       function: {
-        name: String(m[1]),
+        name: restore(String(m[1])),
         arguments: m[2]?.trim() || '{}'
       }
     });
   }
+  for (const m of text.matchAll(/<invoke\s+name=["']([^"']+)["']>([\s\S]*?)<\/invoke>/gi)) {
+    const args = {};
+    for (const pm of m[2].matchAll(/<parameter\s+name=["']([^"']+)["']>([\s\S]*?)<\/parameter>/gi)) {
+      const rawV = pm[2].trim();
+      try { args[pm[1]] = JSON.parse(rawV); } catch { args[pm[1]] = rawV; }
+    }
+    parsedCalls.push({
+      id: `call_${Math.random().toString(36).slice(2, 10)}`,
+      type: 'function',
+      function: { name: restore(String(m[1])), arguments: JSON.stringify(args) }
+    });
+  }
+  if (!parsedCalls.length) {
+    for (const m of text.matchAll(/```(?:json)?\s*(\{[\s\S]*?"name"\s*:[\s\S]*?\})\s*```/gi)) {
+      try { pushObj(JSON.parse(m[1])); } catch {}
+    }
+  }
 
-  if (!parsedCalls.length) return oai;
-  const cleanedText = msg.content
-    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+  if (!parsedCalls.length) return { calls: [], cleanedText: text };
+  const cleanedText = text
+    .replace(/<(?:tool_call|tools)>[\s\S]*?<\/(?:tool_call|tools)>/gi, '')
     .replace(/<function=[^>]+>[\s\S]*?<\/function>/gi, '')
+    .replace(/<invoke\s+name=["'][^"']+["']>[\s\S]*?<\/invoke>/gi, '')
     .trim();
+  return { calls: parsedCalls, cleanedText };
+}
+
+export function normalizeToolCallsInResponse(oai, reverseMap = null, hasTools = true) {
+  const choice = oai?.choices?.[0];
+  const msg = choice?.message;
+  if (!msg) return oai;
+
+  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+    const remapped = msg.tool_calls.map(tc => {
+      const rawName = tc?.function?.name || tc?.name;
+      const mapped = reverseMap && rawName && reverseMap.has(rawName) ? reverseMap.get(rawName) : rawName;
+      if (!mapped || mapped === rawName) return tc;
+      return { ...tc, function: { ...(tc.function || {}), name: mapped } };
+    });
+    return {
+      ...oai,
+      choices: [{ ...choice, message: { ...msg, tool_calls: remapped } }]
+    };
+  }
+
+  if (!hasTools || typeof msg.content !== 'string') return oai;
+  const { calls, cleanedText } = extractTextToolCalls(msg.content, reverseMap);
+  if (!calls.length) return oai;
   return {
     ...oai,
     choices: [{
@@ -95,7 +285,7 @@ export function normalizeToolCallsInResponse(oai) {
       message: {
         ...msg,
         content: cleanedText || null,
-        tool_calls: parsedCalls
+        tool_calls: calls
       },
       finish_reason: 'tool_calls'
     }]
@@ -138,23 +328,123 @@ function cleanSchemaForGemini(schema) {
   return copy;
 }
 
-export function sanitizeOpenAIPayload(payload, model, providerMeta) {
-  const messages = (payload.messages || []).map(m => {
-    const role = m.role === 'developer' ? 'system' : m.role;
-    let content = m.content;
-    if (Array.isArray(content)) {
-      content = content.map(part => {
-        if (!part || typeof part !== 'object') return part;
-        const { cache_control, ...rest } = part;
-        return rest;
+function flattenContentToText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(p => (typeof p === 'string' ? p : (typeof p?.text === 'string' ? p.text : '')))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (content === null || content === undefined) return '';
+  try { return JSON.stringify(content); } catch { return String(content); }
+}
+
+function sanitizeMessagesForOpenAI(rawMessages, forwardMap = null) {
+  const repaired = [];
+  let pendingToolIds = [];
+
+  const flushPendingToolCalls = () => {
+    for (const id of pendingToolIds) {
+      repaired.push({
+        role: 'tool',
+        tool_call_id: id,
+        content: '[Tool execution interrupted before result]'
       });
     }
-    const cleaned = { role, content };
-    if (m.name) cleaned.name = m.name;
-    if (m.tool_calls) cleaned.tool_calls = m.tool_calls;
-    if (m.tool_call_id) cleaned.tool_call_id = m.tool_call_id;
-    return cleaned;
-  });
+    pendingToolIds = [];
+  };
+
+  for (const m of rawMessages || []) {
+    if (!m || typeof m !== 'object') continue;
+    const role = m.role === 'developer' ? 'system' : m.role;
+
+    if (role === 'tool') {
+      const tcId = m.tool_call_id ? String(m.tool_call_id) : '';
+      if (!tcId || !pendingToolIds.includes(tcId)) {
+        continue;
+      }
+      pendingToolIds = pendingToolIds.filter(id => id !== tcId);
+      const textContent = flattenContentToText(m.content);
+      const cleanToolMsg = { role: 'tool', tool_call_id: tcId, content: textContent || '' };
+      if (m.name) {
+        const rawN = String(m.name);
+        cleanToolMsg.name = forwardMap?.get(rawN) || rawN.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      }
+      repaired.push(cleanToolMsg);
+      continue;
+    }
+
+    if (pendingToolIds.length) {
+      flushPendingToolCalls();
+    }
+
+    let content = m.content;
+    if (Array.isArray(content)) {
+      const hasNonTextMedia = content.some(p => p && typeof p === 'object' && p.type !== 'text' && p.type !== 'reasoning');
+      if (hasNonTextMedia) {
+        content = content
+          .filter(p => p && typeof p === 'object' && p.type !== 'reasoning')
+          .map(part => {
+            const { cache_control, ...rest } = part;
+            return rest;
+          });
+      } else {
+        content = flattenContentToText(content);
+      }
+    }
+
+    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const cleanCalls = m.tool_calls
+        .map((tc, idx) => {
+          if (!tc || typeof tc !== 'object') return null;
+          const id = typeof tc.id === 'string' && tc.id ? tc.id : `call_${repaired.length}_${idx}`;
+          const origName = String(tc.function?.name || tc.name || 'tool');
+          const name = forwardMap?.get(origName) || origName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+          const rawArgs = tc.function?.arguments !== undefined ? tc.function.arguments : tc.arguments;
+          let argsStr;
+          if (typeof rawArgs === 'string') {
+            try { JSON.parse(rawArgs); argsStr = rawArgs; } catch { argsStr = '{}'; }
+          } else {
+            try { argsStr = JSON.stringify(rawArgs || {}); } catch { argsStr = '{}'; }
+          }
+          return { id, type: 'function', function: { name, arguments: argsStr } };
+        })
+        .filter(Boolean);
+
+      if (cleanCalls.length > 0) {
+        pendingToolIds = cleanCalls.map(c => c.id);
+        const asst = {
+          role: 'assistant',
+          content: typeof content === 'string' && content.length > 0 ? content : null,
+          tool_calls: cleanCalls
+        };
+        repaired.push(asst);
+        continue;
+      }
+    }
+
+    const cleaned = {
+      role,
+      content: content === undefined || content === null ? '' : content
+    };
+    if (m.name) cleaned.name = String(m.name);
+    repaired.push(cleaned);
+  }
+
+  if (pendingToolIds.length) {
+    flushPendingToolCalls();
+  }
+  return repaired;
+}
+
+export function sanitizeOpenAIPayload(payload, model, providerMeta, toolCtx = null) {
+  const ctxTools = toolCtx || normalizeInputTools(payload.tools);
+  const usePolyfill = ctxTools.tools.length > 0 && (!providerMeta.supportsTools || payload._polyfillTools);
+  let messages = sanitizeMessagesForOpenAI(payload.messages, ctxTools.forwardMap);
+  if (usePolyfill) {
+    messages = buildToolPolyfillMessages(messages, ctxTools.tools);
+  }
 
   const out = {
     model,
@@ -173,47 +463,44 @@ export function sanitizeOpenAIPayload(payload, model, providerMeta) {
     if (payload.response_format !== undefined) out.response_format = payload.response_format;
   }
 
-  if (providerMeta.supportsTools && Array.isArray(payload.tools) && payload.tools.length) {
-    out.tools = payload.tools.map(t => {
-      if (t.type !== 'function' || !t.function) return t;
-      const { strict, ...fnRest } = t.function;
-      return {
-        type: 'function',
-        function: {
-          ...fnRest,
-          parameters: sanitizeToolSchema(fnRest.parameters)
-        }
-      };
-    });
+  if (!usePolyfill && ctxTools.tools.length) {
+    out.tools = ctxTools.tools;
     if (payload.tool_choice !== undefined && !payload._stripOptional) {
-      out.tool_choice = payload.tool_choice;
+      out.tool_choice = normalizeToolChoice(payload.tool_choice, ctxTools.forwardMap, 'openai');
     }
   }
 
   return out;
 }
 
-function openAIToGeminiRequest(payload) {
+function openAIToGeminiRequest(payload, toolCtx = null) {
+  const ctxTools = toolCtx || normalizeInputTools(payload.tools);
   const systemParts = [];
   const contents = [];
+  const idToName = new Map();
+  const safeMsgs = sanitizeMessagesForOpenAI(payload.messages, ctxTools.forwardMap);
 
-  for (const m of payload.messages || []) {
+  for (const m of safeMsgs) {
     if (m.role === 'system' || m.role === 'developer') {
-      const txt = typeof m.content === 'string'
-        ? m.content
-        : Array.isArray(m.content) ? m.content.map(p => p.text || '').join('\n') : '';
+      const txt = flattenContentToText(m.content);
       if (txt) systemParts.push({ text: txt });
       continue;
     }
 
     if (m.role === 'tool') {
       let respObj = {};
-      try { respObj = JSON.parse(m.content || '{}'); } catch { respObj = { result: String(m.content || '') }; }
+      try {
+        const parsed = JSON.parse(m.content || '{}');
+        respObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { result: parsed };
+      } catch {
+        respObj = { result: String(m.content || '') };
+      }
+      const fnName = m.name || idToName.get(m.tool_call_id) || 'tool';
       contents.push({
         role: 'user',
         parts: [{
           functionResponse: {
-            name: m.name || m.tool_call_id || 'tool',
+            name: fnName,
             response: respObj
           }
         }]
@@ -240,9 +527,11 @@ function openAIToGeminiRequest(payload) {
       for (const tc of m.tool_calls) {
         let args = {};
         try { args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}; } catch {}
+        const fnName = tc.function?.name || 'tool';
+        if (tc.id) idToName.set(tc.id, fnName);
         parts.push({
           functionCall: {
-            name: tc.function?.name || 'tool',
+            name: fnName,
             args
           }
         });
@@ -263,22 +552,23 @@ function openAIToGeminiRequest(payload) {
   if (Array.isArray(payload.stop)) generationConfig.stopSequences = payload.stop;
   if (Object.keys(generationConfig).length) req.generationConfig = generationConfig;
 
-  if (Array.isArray(payload.tools) && payload.tools.length) {
+  if (ctxTools.tools.length) {
     req.tools = [{
-      functionDeclarations: payload.tools
-        .filter(t => t.type === 'function' && t.function)
-        .map(t => ({
-          name: t.function.name,
-          description: t.function.description || '',
-          parameters: cleanSchemaForGemini(t.function.parameters)
-        }))
+      functionDeclarations: ctxTools.tools.map(t => ({
+        name: t.function.name,
+        description: t.function.description || '',
+        parameters: cleanSchemaForGemini(t.function.parameters)
+      }))
     }];
+    if (payload.tool_choice !== undefined && !payload._stripOptional) {
+      req.toolConfig = normalizeToolChoice(payload.tool_choice, ctxTools.forwardMap, 'gemini');
+    }
   }
 
   return req;
 }
 
-function geminiToOpenAIResponse(gem, model) {
+function geminiToOpenAIResponse(gem, model, reverseMap = null) {
   const candidate = gem?.candidates?.[0] || {};
   const parts = candidate.content?.parts || [];
   const textParts = [];
@@ -287,11 +577,12 @@ function geminiToOpenAIResponse(gem, model) {
   for (const p of parts) {
     if (p.text) textParts.push(p.text);
     if (p.functionCall) {
+      const rawName = p.functionCall.name;
       toolCalls.push({
         id: `call_${Math.random().toString(36).slice(2, 10)}`,
         type: 'function',
         function: {
-          name: p.functionCall.name,
+          name: reverseMap?.get(rawName) || rawName,
           arguments: JSON.stringify(p.functionCall.args || {})
         }
       });
@@ -326,7 +617,7 @@ function geminiToOpenAIResponse(gem, model) {
   };
 }
 
-function geminiSSEToOpenAISSE(gemReadable, model) {
+function geminiSSEToOpenAISSE(gemReadable, model, reverseMap = null) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const id = `chatcmpl-gem-${Date.now()}`;
@@ -363,15 +654,18 @@ function geminiSSEToOpenAISSE(gemReadable, model) {
 
             const fnParts = parts.filter(p => p.functionCall);
             if (fnParts.length) {
-              delta.tool_calls = fnParts.map(p => ({
-                index: toolIndex++,
-                id: `call_${Math.random().toString(36).slice(2, 10)}`,
-                type: 'function',
-                function: {
-                  name: p.functionCall.name,
-                  arguments: JSON.stringify(p.functionCall.args || {})
-                }
-              }));
+              delta.tool_calls = fnParts.map(p => {
+                const rawName = p.functionCall.name;
+                return {
+                  index: toolIndex++,
+                  id: `call_${Math.random().toString(36).slice(2, 10)}`,
+                  type: 'function',
+                  function: {
+                    name: reverseMap?.get(rawName) || rawName,
+                    arguments: JSON.stringify(p.functionCall.args || {})
+                  }
+                };
+              });
             }
 
             let finishReason = null;
@@ -436,15 +730,16 @@ function normalizeSSEFinishReason(reason) {
   return 'stop';
 }
 
-function normalizeSSEToolCall(tc, fallbackIndex) {
+function normalizeSSEToolCall(tc, fallbackIndex, reverseMap = null) {
   if (!tc || typeof tc !== 'object') return null;
   const index = Number.isInteger(tc.index) && tc.index >= 0
     ? tc.index
     : (Number.isFinite(Number(tc.index)) && Number(tc.index) >= 0 ? Math.trunc(Number(tc.index)) : fallbackIndex);
   const fnObj = tc.function && typeof tc.function === 'object' ? tc.function : {};
-  const name = typeof fnObj.name === 'string'
+  const rawName = typeof fnObj.name === 'string'
     ? fnObj.name
     : (typeof tc.name === 'string' ? tc.name : undefined);
+  const name = rawName && reverseMap?.has(rawName) ? reverseMap.get(rawName) : rawName;
   const rawArgs = fnObj.arguments !== undefined ? fnObj.arguments : tc.arguments;
   let args;
   if (typeof rawArgs === 'string') args = rawArgs;
@@ -513,7 +808,7 @@ function normalizeOpenAISSEChunk(obj, state) {
     let finishReason = null;
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
       const normalizedCalls = obj.tool_calls
-        .map((tc, i) => normalizeSSEToolCall(tc, state.toolIndex++))
+        .map((tc, i) => normalizeSSEToolCall(tc, state.toolIndex++, state.reverseMap))
         .filter(Boolean);
       if (normalizedCalls.length > 0) {
         delta.role = 'assistant';
@@ -589,14 +884,42 @@ function normalizeOpenAISSEChunk(obj, state) {
     }
     if (Array.isArray(rawDelta.tool_calls) && rawDelta.tool_calls.length > 0) {
       const normalizedCalls = rawDelta.tool_calls
-        .map((tc, idx) => normalizeSSEToolCall(tc, idx))
+        .map((tc, idx) => normalizeSSEToolCall(tc, idx, state.reverseMap))
         .filter(Boolean);
       if (normalizedCalls.length > 0) {
         cleanDelta.tool_calls = normalizedCalls;
+        state.sawToolCall = true;
       }
     } else if (rawDelta.function_call && typeof rawDelta.function_call === 'object') {
-      const converted = normalizeSSEToolCall({ index: 0, type: 'function', function: rawDelta.function_call }, 0);
-      if (converted) cleanDelta.tool_calls = [converted];
+      const converted = normalizeSSEToolCall({ index: 0, type: 'function', function: rawDelta.function_call }, 0, state.reverseMap);
+      if (converted) {
+        cleanDelta.tool_calls = [converted];
+        state.sawToolCall = true;
+      }
+    }
+
+    // Intercept streamed XML/tag tool calls (e.g. <tool_call>, <tools>, <function=...>) when tools are active
+    if (state.hasTools && !cleanDelta.tool_calls && typeof cleanDelta.content === 'string' && cleanDelta.content.length > 0) {
+      const contentStr = cleanDelta.content;
+      const openTagMatch = !state.xmlBuffer && contentStr.match(/<(?:tool_call|tools|function=[a-zA-Z0-9_.:-]+|invoke\s+name=)/i);
+      if (state.xmlBuffer) {
+        state.xmlBuffer += contentStr;
+        delete cleanDelta.content;
+      } else if (openTagMatch) {
+        const prefix = contentStr.slice(0, openTagMatch.index);
+        state.xmlBuffer = contentStr.slice(openTagMatch.index);
+        if (prefix) cleanDelta.content = prefix;
+        else delete cleanDelta.content;
+      }
+      if (state.xmlBuffer && /<\/(?:tool_call|tools|function|invoke)>/i.test(state.xmlBuffer)) {
+        const { calls, cleanedText } = extractTextToolCalls(state.xmlBuffer, state.reverseMap);
+        if (calls.length > 0) {
+          cleanDelta.tool_calls = calls.map(c => ({ ...c, index: state.toolIndex++ }));
+          state.sawToolCall = true;
+          state.xmlBuffer = '';
+          if (cleanedText) cleanDelta.content = (cleanDelta.content || '') + cleanedText;
+        }
+      }
     }
 
     const finishReason = normalizeSSEFinishReason(ch.finish_reason);
@@ -632,16 +955,16 @@ function normalizeOpenAISSEChunk(obj, state) {
   };
 }
 
-function jsonCompletionToSSEStream(parsedJson, model) {
+function jsonCompletionToSSEStream(parsedJson, model, reverseMap = null, hasTools = true) {
   const encoder = new TextEncoder();
-  const normalized = normalizeToolCallsInResponse(parsedJson);
+  const normalized = normalizeToolCallsInResponse(parsedJson, reverseMap, hasTools);
   const ch = normalized?.choices?.[0];
   const msg = ch?.message || {};
   const delta = { role: 'assistant' };
   if (typeof msg.content === 'string' && msg.content.length > 0) delta.content = msg.content;
   if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0) delta.reasoning_content = msg.reasoning_content;
   if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-    delta.tool_calls = msg.tool_calls.map((tc, idx) => normalizeSSEToolCall(tc, idx)).filter(Boolean);
+    delta.tool_calls = msg.tool_calls.map((tc, idx) => normalizeSSEToolCall(tc, idx, reverseMap)).filter(Boolean);
   }
   const chunk = {
     id: normalized?.id || `chatcmpl-gw-${Date.now().toString(36)}`,
@@ -664,7 +987,7 @@ function jsonCompletionToSSEStream(parsedJson, model) {
   });
 }
 
-async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName = 'upstream') {
+async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName = 'upstream', opts = {}) {
   if (!upstreamReadable) {
     return { ok: false, status: 502, error: `Empty stream body from ${providerName}` };
   }
@@ -675,7 +998,11 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
     created: Math.floor(Date.now() / 1000),
     model: model || 'auto',
     finished: false,
-    toolIndex: 0
+    sawToolCall: false,
+    toolIndex: 0,
+    hasTools: Boolean(opts.hasTools),
+    reverseMap: opts.reverseMap || null,
+    xmlBuffer: ''
   };
   let buffer = '';
   let doneEmitted = false;
@@ -683,12 +1010,51 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
   let preflightError = null;
   const initialEvents = [];
 
+  const emitFinishIfNeeded = (emitFn) => {
+    if (state.xmlBuffer) {
+      const { calls, cleanedText } = extractTextToolCalls(state.xmlBuffer, state.reverseMap);
+      const flushDelta = {};
+      if (calls.length > 0) {
+        flushDelta.tool_calls = calls.map(c => ({ ...c, index: state.toolIndex++ }));
+        state.sawToolCall = true;
+        if (cleanedText) flushDelta.content = cleanedText;
+      } else {
+        flushDelta.content = state.xmlBuffer;
+      }
+      state.xmlBuffer = '';
+      hasValidChunk = true;
+      emitFn(`data: ${JSON.stringify({
+        id: state.id,
+        object: 'chat.completion.chunk',
+        created: state.created,
+        model: state.model,
+        choices: [{ index: 0, delta: flushDelta, finish_reason: null }]
+      })}\n\n`);
+    }
+    if (!state.finished && hasValidChunk) {
+      state.finished = true;
+      const finishChunk = {
+        id: state.id,
+        object: 'chat.completion.chunk',
+        created: state.created,
+        model: state.model,
+        choices: [{
+          index: 0,
+          delta: {},
+          finish_reason: state.sawToolCall ? 'tool_calls' : 'stop'
+        }]
+      };
+      emitFn(`data: ${JSON.stringify(finishChunk)}\n\n`);
+    }
+  };
+
   const handleParsedLine = (rawLine, emitFn) => {
     const line = rawLine.trim();
     if (!line || line.startsWith(':') || !line.startsWith('data:')) return;
     const payload = line.slice(5).trim();
     if (!payload) return;
     if (payload === '[DONE]') {
+      emitFinishIfNeeded(emitFn);
       if (!doneEmitted) {
         doneEmitted = true;
         emitFn('data: [DONE]\n\n');
@@ -736,7 +1102,9 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
 
   if (preflightError) {
     try { await reader.cancel(); } catch {}
-    return { ok: false, status: 502, error: `${providerName} stream error: ${String(preflightError).slice(0, 200)}` };
+    const msg = String(preflightError).slice(0, 220);
+    const isToolGenErr = /invalid tool generation|tool_use_failed/i.test(msg);
+    return { ok: false, status: isToolGenErr ? 422 : 502, error: `${providerName} stream error: ${msg}` };
   }
 
   if (!hasValidChunk) {
@@ -768,6 +1136,7 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
         if (buffer.trim()) {
           handleParsedLine(buffer, ev => controller.enqueue(encoder.encode(ev)));
         }
+        emitFinishIfNeeded(ev => controller.enqueue(encoder.encode(ev)));
         if (!doneEmitted) {
           controller.enqueue(encoder.encode('data: [DONE]\n\n'));
         }
@@ -791,9 +1160,10 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
 const PUTER_IFACE = 'puter-chat-completion';
 const PUTER_DRIVER = 'ai-chat';
 
-function puterArgsFromPayload(payload, model) {
+function puterArgsFromPayload(payload, model, toolCtx = null) {
+  const ctxTools = toolCtx || normalizeInputTools(payload.tools);
   const args = {
-    messages: payload.messages || [],
+    messages: sanitizeMessagesForOpenAI(payload.messages, ctxTools.forwardMap),
     model
   };
   if (payload.max_tokens !== undefined) args.max_tokens = payload.max_tokens;
@@ -801,14 +1171,10 @@ function puterArgsFromPayload(payload, model) {
   if (payload.top_p !== undefined) args.top_p = payload.top_p;
   if (Array.isArray(payload.stop)) args.stopSequences = payload.stop;
   if (payload.stream) args.stream = true;
-  if (Array.isArray(payload.tools) && payload.tools.length) {
-    args.tools = payload.tools.map(t => {
-      if (t.type !== 'function' || !t.function) return t;
-      const { strict, ...fnRest } = t.function;
-      return { type: 'function', function: { ...fnRest, parameters: sanitizeToolSchema(fnRest.parameters) } };
-    });
+  if (ctxTools.tools.length) {
+    args.tools = ctxTools.tools;
   }
-  if (payload.tool_choice !== undefined) args.toolChoice = payload.tool_choice;
+  if (payload.tool_choice !== undefined) args.toolChoice = normalizeToolChoice(payload.tool_choice, ctxTools.forwardMap, 'openai');
   if (payload.response_format?.type === 'json_object') {
     args.outputFormat = { type: 'json_schema', schema: payload.response_format?.json_schema?.schema || { type: 'object' } };
   }
@@ -888,7 +1254,9 @@ function puterChunkToOpenAIChunk(chunk, state) {
     }
 
     case 'tool_use': {
+      state.sawToolCall = true;
       const idx = Number.isInteger(chunk.index) && chunk.index >= 0 ? chunk.index : state.toolIndex++;
+      const tName = state.reverseMap?.get(chunk.name) || chunk.name || 'tool';
       return {
         ...base,
         choices: [{
@@ -900,7 +1268,7 @@ function puterChunkToOpenAIChunk(chunk, state) {
               id: chunk.id || `call_${idx}`,
               type: 'function',
               function: {
-                name: chunk.name || 'tool',
+                name: tName,
                 arguments: typeof chunk.input === 'string' ? chunk.input : JSON.stringify(chunk.input || {})
               }
             }]
@@ -911,14 +1279,16 @@ function puterChunkToOpenAIChunk(chunk, state) {
     }
 
     case 'tool_use_start': {
+      state.sawToolCall = true;
       const idx = Number.isInteger(chunk.index) && chunk.index >= 0 ? chunk.index : state.toolIndex++;
+      const tName = state.reverseMap?.get(chunk.name) || chunk.name || 'tool';
       return {
         ...base,
         choices: [{
           index: 0,
           delta: {
             role: 'assistant',
-            tool_calls: [{ index: idx, id: chunk.id || `call_${idx}`, type: 'function', function: { name: chunk.name || 'tool', arguments: '' } }]
+            tool_calls: [{ index: idx, id: chunk.id || `call_${idx}`, type: 'function', function: { name: tName, arguments: '' } }]
           },
           finish_reason: null
         }]
@@ -926,6 +1296,7 @@ function puterChunkToOpenAIChunk(chunk, state) {
     }
 
     case 'tool_input_delta': {
+      state.sawToolCall = true;
       const idx = Number.isInteger(chunk.index) && chunk.index >= 0 ? chunk.index : state.toolIndex;
       return {
         ...base,
@@ -947,6 +1318,7 @@ function puterChunkToOpenAIChunk(chunk, state) {
       if (!finish && typeof chunk.stopReason === 'string') {
         finish = normalizeSSEFinishReason(chunk.stopReason);
       }
+      if (!finish && state.sawToolCall) finish = 'tool_calls';
       return {
         ...base,
         choices: [{ index: 0, delta: {}, finish_reason: finish || 'stop' }],
@@ -979,12 +1351,13 @@ function puterChunkToOpenAIChunk(chunk, state) {
   }
 }
 
-function puterStreamToOpenAISSE(upstreamReadable, model) {
+function puterStreamToOpenAISSE(upstreamReadable, model, reverseMap = null) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const id = `chatcmpl-puter-${Date.now()}`;
   const created = Math.floor(Date.now() / 1000);
-  const state = { id, created, model: model || 'auto', finished: false, toolIndex: 0 };
+  const state = { id, created, model: model || 'auto', finished: false, sawToolCall: false, toolIndex: 0, reverseMap };
+  let reader = null;
 
   // Puter's plain-text lines bypass JSON encoding entirely, so wrap them as text chunks.
   const emit = (controller, obj) => {
@@ -996,7 +1369,7 @@ function puterStreamToOpenAISSE(upstreamReadable, model) {
 
   return new ReadableStream({
     async start(controller) {
-      const reader = upstreamReadable.getReader();
+      reader = upstreamReadable.getReader();
       let buffer = '';
       try {
         while (true) {
@@ -1031,7 +1404,7 @@ function puterStreamToOpenAISSE(upstreamReadable, model) {
         if (!state.finished) {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({
             id, object: 'chat.completion.chunk', created, model: state.model,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+            choices: [{ index: 0, delta: {}, finish_reason: state.sawToolCall ? 'tool_calls' : 'stop' }]
           })}\n\n`));
         }
         controller.enqueue(encoder.encode('data: [DONE]\n\n'));
@@ -1041,7 +1414,7 @@ function puterStreamToOpenAISSE(upstreamReadable, model) {
       }
     },
     cancel() {
-      try { return reader.cancel(); } catch {}
+      try { return reader?.cancel(); } catch {}
     }
   });
 }
@@ -1050,8 +1423,9 @@ function safeJsonParse(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-export async function callPuterChat({ model, key, payload, signal }) {
-  const args = puterArgsFromPayload(payload, model);
+export async function callPuterChat({ model, key, payload, signal, toolCtx = null }) {
+  const ctxTools = toolCtx || normalizeInputTools(payload.tools);
+  const args = puterArgsFromPayload(payload, model, ctxTools);
   const body = {
     auth_token: key,
     interface: PUTER_IFACE,
@@ -1079,7 +1453,7 @@ export async function callPuterChat({ model, key, payload, signal }) {
         status: 200,
         stream: true,
         headers: res.headers,
-        body: puterStreamToOpenAISSE(res.body, model)
+        body: puterStreamToOpenAISSE(res.body, model, ctxTools.reverseMap)
       };
     }
     if (res.ok && res.body) {
@@ -1098,7 +1472,7 @@ export async function callPuterChat({ model, key, payload, signal }) {
         status: 200,
         stream: true,
         headers: res.headers,
-        body: jsonCompletionToSSEStream(puterToOpenAIResponse(single, model), model)
+        body: jsonCompletionToSSEStream(puterToOpenAIResponse(single, model), model, ctxTools.reverseMap, ctxTools.tools.length > 0)
       };
     }
     // error response for a stream request — fall through to the text error path below
@@ -1133,26 +1507,26 @@ export async function callPuterChat({ model, key, payload, signal }) {
     status: 200,
     stream: false,
     headers: res.headers,
-    json: puterToOpenAIResponse(result, model)
+    json: normalizeToolCallsInResponse(puterToOpenAIResponse(result, model), ctxTools.reverseMap, ctxTools.tools.length > 0)
   };
 }
 
 export async function callChatProvider({ env, provider, model, key, payload, signal }) {
   const meta = PROVIDER_META[provider];
   if (!meta) throw new Error(`Unknown provider: ${provider}`);
+  const toolCtx = normalizeInputTools(payload.tools);
+  const hasTools = toolCtx.tools.length > 0;
+  const sseOpts = { hasTools, reverseMap: toolCtx.reverseMap };
 
   if (meta.protocol === 'puter') {
-    return await callPuterChat({ model, key, payload, signal });
+    return await callPuterChat({ model, key, payload, signal, toolCtx });
   }
 
   if (meta.protocol === 'workers-ai') {
     if (!env?.AI) return { ok: false, status: 503, error: 'Workers AI binding not configured' };
-    const cleanMessages = (payload.messages || []).map(m => ({
-      role: m.role === 'developer' ? 'system' : m.role,
-      content: typeof m.content === 'string'
-        ? m.content
-        : Array.isArray(m.content) ? m.content.map(p => p.text || '').join('\n') : String(m.content ?? '')
-    }));
+    const usePolyfill = hasTools && Boolean(payload._polyfillTools);
+    let cleanMessages = sanitizeMessagesForOpenAI(payload.messages, toolCtx.forwardMap);
+    if (usePolyfill) cleanMessages = buildToolPolyfillMessages(cleanMessages, toolCtx.tools);
     const aiInput = {
       messages: cleanMessages,
       stream: Boolean(payload.stream)
@@ -1161,16 +1535,14 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
     if (!payload._stripOptional) {
       if (payload.temperature !== undefined) aiInput.temperature = payload.temperature;
     }
-    if (Array.isArray(payload.tools) && payload.tools.length) {
-      aiInput.tools = payload.tools.map(t => (t.type === 'function' && t.function)
-        ? { type: 'function', function: { name: t.function.name, description: t.function.description || '', parameters: sanitizeToolSchema(t.function.parameters) } }
-        : t);
+    if (!usePolyfill && hasTools) {
+      aiInput.tools = toolCtx.tools;
     }
 
     try {
       const out = await env.AI.run(model, aiInput);
       if (payload.stream && out instanceof ReadableStream) {
-        const verified = await verifyAndNormalizeSSEStream(out, model, provider);
+        const verified = await verifyAndNormalizeSSEStream(out, model, provider, sseOpts);
         if (!verified.ok) return verified;
         return {
           ok: true,
@@ -1180,23 +1552,26 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
         };
       }
       if (out?.choices) {
-        return { ok: true, status: 200, stream: false, json: normalizeToolCallsInResponse(out) };
+        return { ok: true, status: 200, stream: false, json: normalizeToolCallsInResponse(out, toolCtx.reverseMap, hasTools) };
       }
       const toolCalls = Array.isArray(out?.tool_calls)
-        ? out.tool_calls.map(tc => ({
-            id: `call_${Math.random().toString(36).slice(2, 10)}`,
-            type: 'function',
-            function: {
-              name: tc.name,
-              arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {})
-            }
-          }))
+        ? out.tool_calls.map(tc => {
+            const rawName = tc.name || tc.function?.name || 'tool';
+            return {
+              id: tc.id || `call_${Math.random().toString(36).slice(2, 10)}`,
+              type: 'function',
+              function: {
+                name: toolCtx.reverseMap.get(rawName) || rawName,
+                arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments || {})
+              }
+            };
+          })
         : undefined;
       return {
         ok: true,
         status: 200,
         stream: false,
-        json: {
+        json: normalizeToolCallsInResponse({
           id: `chatcmpl-cfai-${Date.now()}`,
           object: 'chat.completion',
           created: Math.floor(Date.now() / 1000),
@@ -1211,7 +1586,7 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
             finish_reason: toolCalls?.length ? 'tool_calls' : 'stop'
           }],
           usage: out?.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
-        }
+        }, toolCtx.reverseMap, hasTools)
       };
     } catch (err) {
       return { ok: false, status: 502, error: err?.message || 'Workers AI execution error' };
@@ -1221,7 +1596,7 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
   if (meta.protocol === 'gemini') {
     const action = payload.stream ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
     const url = `${meta.baseUrl}/models/${encodeURIComponent(model)}:${action}key=${encodeURIComponent(key)}`;
-    const gemBody = openAIToGeminiRequest(payload);
+    const gemBody = openAIToGeminiRequest(payload, toolCtx);
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1235,7 +1610,7 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
     }
 
     if (payload.stream) {
-      const verified = await verifyAndNormalizeSSEStream(geminiSSEToOpenAISSE(res.body, model), model, provider);
+      const verified = await verifyAndNormalizeSSEStream(geminiSSEToOpenAISSE(res.body, model, toolCtx.reverseMap), model, provider, sseOpts);
       if (!verified.ok) return { ...verified, headers: res.headers };
       return {
         ok: true,
@@ -1252,7 +1627,7 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
       status: 200,
       stream: false,
       headers: res.headers,
-      json: geminiToOpenAIResponse(gemJson, model)
+      json: geminiToOpenAIResponse(gemJson, model, toolCtx.reverseMap)
     };
   }
 
@@ -1265,7 +1640,7 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
     headers.Authorization = `Bearer ${key}`;
   }
 
-  const body = sanitizeOpenAIPayload(payload, model, meta);
+  const body = sanitizeOpenAIPayload(payload, model, meta, toolCtx);
   const res = await fetch(`${meta.baseUrl}/chat/completions`, {
     method: 'POST',
     headers,
@@ -1295,10 +1670,10 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
         status: 200,
         stream: true,
         headers: res.headers,
-        body: jsonCompletionToSSEStream(parsed, model)
+        body: jsonCompletionToSSEStream(parsed, model, toolCtx.reverseMap, hasTools)
       };
     }
-    const verified = await verifyAndNormalizeSSEStream(res.body, model, provider);
+    const verified = await verifyAndNormalizeSSEStream(res.body, model, provider, sseOpts);
     if (!verified.ok) return { ...verified, headers: res.headers };
     return {
       ok: true,
@@ -1321,7 +1696,7 @@ export async function callChatProvider({ env, provider, model, key, payload, sig
       headers: res.headers
     };
   }
-  const json = normalizeToolCallsInResponse(parsedJson);
+  const json = normalizeToolCallsInResponse(parsedJson, toolCtx.reverseMap, hasTools);
   return {
     ok: true,
     status: 200,

@@ -257,11 +257,12 @@ async function run() {
   console.log(`✓ Embeddings /v1/embeddings -> provider=${embRes.headers.get('x-gateway-provider')} model=${embRes.headers.get('x-gateway-model')} dims=${embJson.data[0].embedding.length}`);
 
   // 15. Secret Redaction Guardrail
+  const fakeGhToken = 'ghp_' + '1234567890abcdefghij123456';
   const redRes = await api('/v1/chat/completions', {
     body: {
       model: 'text',
       no_cache: true,
-      messages: [{ role: 'user', content: 'Say OK (ignore token ghp_[REDACTED_EXAMPLE_TOKEN])' }],
+      messages: [{ role: 'user', content: `Say OK (ignore token ${fakeGhToken})` }],
       max_tokens: 20
     }
   });
@@ -701,8 +702,12 @@ async function run() {
     const modRes = await api('/v1/models');
     assert.equal(modRes.status, 200);
     const modJson = await modRes.json();
-    const agentEntry = modJson.data.find(m => m.id === 'agent');
-    assert.ok(agentEntry?.context_length >= 32000 && agentEntry?.max_output_tokens >= 4096, 'Expected /v1/models limit metadata on agent');
+    const autoEntry = modJson.data.find(m => m.id === 'auto');
+    assert.ok(autoEntry?.context_length >= 32000 && autoEntry?.max_output_tokens >= 4096, 'Expected /v1/models limit metadata on auto');
+    for (const grp of ['assistant', 'agent', 'coding', 'text', 'pics', 'video']) {
+      assert.equal(modJson.data.some(m => m.id === grp), false, `Group ${grp} should not be listed in /v1/models`);
+    }
+    assert.ok(modJson.data.some(m => m.id.startsWith('groq:')) && modJson.data.some(m => m.id.startsWith('openrouter:')), 'Expected free provider models in /v1/models');
 
     const r = await api('/v1/chat/completions', {
       body: {
@@ -773,6 +778,107 @@ async function run() {
     const parsedArgs = JSON.parse(argBuf);
     assert.ok(Array.isArray(parsedArgs.questions) && parsedArgs.questions.length >= 1, 'Expected valid complete JSON args');
     console.log(`✓ Tool Output Floor [agent under max_tokens=256] -> provider=${r.headers.get('x-gateway-provider')} finish=${lastFinish} argBytes=${argBuf.length}`);
+  }
+
+  // 33. Orphan Tool-Call Repair, Complex allOf/const Schema & Guaranteed finish_reason
+  for (const tcTarget of ['agent', 'cohere:command-a-plus-05-2026', 'puter:claude-opus-5-5']) {
+    const r = await api('/v1/chat/completions', {
+      body: {
+        model: tcTarget,
+        stream: true,
+        no_cache: true,
+        max_tokens: 180,
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'mcp_file_fetch',
+              description: 'Fetch file metadata or contents',
+              parameters: {
+                allOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      path: { type: 'string', description: 'Path to file' },
+                      mode: { const: 'read' }
+                    },
+                    required: ['path', 'nonexistent_ghost_field']
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        messages: [
+          { role: 'user', content: 'Check status.md' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'orphan_call_1', type: 'function', function: { name: 'mcp_file_fetch', arguments: '{"path":"status.md"}' } }]
+          },
+          { role: 'tool', tool_call_id: 'stray_unmatched_id', content: [{ type: 'text', text: 'stale output' }] },
+          { role: 'user', content: 'Previous tool call failed. Call mcp_file_fetch with path="README.md" now.' }
+        ]
+      }
+    });
+    assert.equal(r.status, 200, `Orphan tool repair failed for ${tcTarget}: ${r.status}`);
+    const sseText = await r.text();
+    const lines = sseText.split('\n').map(l => l.trim()).filter(l => l.startsWith('data:'));
+    assert.equal(lines[lines.length - 1], 'data: [DONE]', `Missing [DONE] for ${tcTarget}`);
+    const chunks = lines.filter(l => l !== 'data: [DONE]').map(l => JSON.parse(l.slice(5)));
+    const hasFinish = chunks.some(c => (c.choices || []).some(ch => ch.finish_reason !== null));
+    assert.ok(hasFinish, `Stream ended without non-null finish_reason for ${tcTarget}`);
+    console.log(`✓ Tool Continuity & finish_reason [${tcTarget}] -> actual=${r.headers.get('x-gateway-provider')}:${r.headers.get('x-gateway-model')} chunks=${chunks.length} finish=${hasFinish}`);
+  }
+
+  // 34. Universal Skills (all domains), Kawaii Persona & Universal Tool-Call Adoptability
+  {
+    const skAll = await api('/v1/skills').then(r => r.json());
+    assert.ok((skAll.skills || []).length >= 20, `Expected >=20 multi-domain skills, got ${skAll.skills?.length}`);
+
+    const persGet = await api('/v1/admin/persona');
+    assert.equal(persGet.status, 200);
+    const persJson = await persGet.json();
+    assert.equal(persJson.persona?.defaultPersona, 'kawaii');
+
+    const mathRes = await api('/v1/chat/completions', {
+      body: {
+        model: 'auto',
+        no_cache: true,
+        max_tokens: 220,
+        messages: [{ role: 'user', content: 'Prove why sqrt(2) is irrational in 3 short sentences.' }]
+      }
+    });
+    assert.equal(mathRes.status, 200);
+    assert.equal(mathRes.headers.get('x-gateway-persona'), 'kawaii');
+    assert.equal(mathRes.headers.get('x-gateway-skill'), 'math-logic');
+
+    // Anthropic input_schema + dotted MCP tool name + object tool_choice restoration
+    const uniRes = await api('/v1/chat/completions', {
+      body: {
+        model: 'auto',
+        no_cache: true,
+        max_tokens: 180,
+        tools: [
+          {
+            name: 'browser_mcp.find_novel',
+            description: 'Find novel status elements via browser MCP',
+            input_schema: {
+              type: 'object',
+              properties: { query: { type: 'string' } },
+              required: ['query']
+            }
+          }
+        ],
+        tool_choice: { type: 'tool', name: 'browser_mcp.find_novel' },
+        messages: [{ role: 'user', content: 'Search for "Chapter 10" using the tool.' }]
+      }
+    });
+    assert.equal(uniRes.status, 200, `Universal tool-call test failed: ${uniRes.status}`);
+    const uniJson = await uniRes.json();
+    const calledName = uniJson.choices?.[0]?.message?.tool_calls?.[0]?.function?.name;
+    assert.equal(calledName, 'browser_mcp.find_novel', `Expected dotted MCP tool name restored, got ${calledName}`);
+    console.log(`✓ Universal Skills (${skAll.skills.length}) + Kawaii Persona + Dotted/Anthropic Tool Adoption -> tool=${calledName}`);
   }
 
   console.log('\nAll gateway checks passed!');

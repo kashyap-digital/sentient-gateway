@@ -35,10 +35,10 @@ export const GROUPS = {
     defaultMaxTokens: 8192,
     candidates: [
       { provider: 'groq', model: 'openai/gpt-oss-120b' },
-      { provider: 'gemini', model: 'gemini-4-hydrogen' },
-      { provider: 'workers_ai', model: '@cf/openai/gpt-oss-120b' },
-      { provider: 'openrouter', model: 'nvidia/nemotron-3-ultra-550b-a55b:free' },
       { provider: 'cohere', model: 'command-a-plus-05-2026' },
+      { provider: 'workers_ai', model: '@cf/openai/gpt-oss-120b' },
+      { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free' },
+      { provider: 'puter', model: 'claude-opus-5-5' },
       { provider: 'gemini', model: 'gemini-3.8-flash' },
       { provider: 'nvidia', model: 'moonshotai/kimi-k3.1-pro' },
       { provider: 'freemodel', model: 'gpt-6.2-astra' },
@@ -46,7 +46,6 @@ export const GROUPS = {
       { provider: 'workers_ai', model: '@cf/zai-org/glm-5.3' },
       { provider: 'openrouter', model: 'openrouter/free' },
       // PHASE 7: Puter.js frontier fallback
-      { provider: 'puter', model: 'claude-opus-5-5' },
       { provider: 'puter', model: 'gpt-6-sol' },
       { provider: 'puter', model: 'grok-4.3' }
     ]
@@ -59,9 +58,11 @@ export const GROUPS = {
     defaultMaxTokens: 8192,
     candidates: [
       { provider: 'groq', model: 'openai/gpt-oss-120b' },
-      { provider: 'mistral', model: 'codestral-latest' },
       { provider: 'workers_ai', model: '@cf/openai/gpt-oss-120b' },
       { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free' },
+      { provider: 'cohere', model: 'command-a-plus-05-2026' },
+      { provider: 'puter', model: 'claude-opus-5-5' },
+      { provider: 'mistral', model: 'codestral-latest' },
       { provider: 'gemini', model: 'gemini-3.8-flash' },
       { provider: 'workers_ai', model: '@cf/deepseek-ai/deepseek-v4.1-flash-1017' },
       { provider: 'groq', model: 'qwen/qwen3.8-27b' },

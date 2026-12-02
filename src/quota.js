@@ -1126,6 +1126,42 @@ export function applyQuotaSaver(payload, group, intent, groupDefaultMax = 4096) 
     }
   }
 
+  // 2c. Few-but-huge transcripts: a short message list where one or two turns
+  // carry tens of thousands of tokens (pasted files, long tool dumps). The
+  // tail-preserving pass above keeps every message verbatim in that shape, so
+  // trim oversized non-system turns directly when the whole request is far
+  // beyond any provider's sane TTFB budget.
+  const HUGE_FEW_MSGS_TOKENS = 60000;
+  if (
+    quotaConfig.compactHistory
+    && intent?.estimatedTokens > HUGE_FEW_MSGS_TOKENS
+    && Array.isArray(working.messages)
+    && working.messages.length <= 10
+  ) {
+    let hugeSaved = 0;
+    const hugeNext = working.messages.map((m, idx) => {
+      if (idx === 0 && m.role === 'system') return m;
+      if (Array.isArray(m.tool_calls)) return m;
+      const text = typeof m.content === 'string'
+        ? m.content
+        : (Array.isArray(m.content) ? m.content.map(p => (typeof p === 'string' ? p : p?.text || '')).join('') : '');
+      if (text.length > 6000) {
+        const c = `${text.slice(0, 3000)}\n...[quota-saver trimmed ${text.length - 3600} chars from oversized turn]...\n${text.slice(-600)}`;
+        hugeSaved += text.length - c.length;
+        return { ...m, content: c };
+      }
+      return m;
+    });
+    if (hugeSaved > 0) {
+      compacted = true;
+      const hugeTokens = Math.ceil(hugeSaved / 3.8);
+      savedTokens += hugeTokens;
+      quotaState.savedTokensEst += hugeTokens;
+      quotaState.compactedRequests += 1;
+      working = { ...working, messages: hugeNext };
+    }
+  }
+
   return { payload: working, savedTokens, clampedMaxTokens, compacted };
 }
 

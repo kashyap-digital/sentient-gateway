@@ -6,10 +6,17 @@ import {
 import {
   getSkill,
   listSkills,
+  saveSkill,
   discoverRemoteMcpTools,
   callRemoteMcpTool
 } from './skills.js';
-import { getStatusSnapshot } from './state.js';
+import {
+  getStatusSnapshot,
+  getEvolutionSnapshot,
+  stageEvolutionProposal,
+  resolveEvolutionProposal,
+  bumpConfigEpoch
+} from './state.js';
 import { executeStructuredJson } from './structured.js';
 
 const BUILTIN_AGENT_TOOLS = [
@@ -424,6 +431,7 @@ export async function savePipeline(env, input) {
     updatedAt: new Date().toISOString()
   };
   customPipelines[id] = pipeline;
+  bumpConfigEpoch();
   if (env?.GATEWAY_KV) {
     await env.GATEWAY_KV.put('pipelines:v1', JSON.stringify(customPipelines));
     pipelinesLoadedAt = Date.now();
@@ -434,6 +442,7 @@ export async function savePipeline(env, input) {
 export async function deletePipeline(env, id) {
   if (!customPipelines[id]) return false;
   delete customPipelines[id];
+  bumpConfigEpoch();
   if (env?.GATEWAY_KV) {
     await env.GATEWAY_KV.put('pipelines:v1', JSON.stringify(customPipelines));
     pipelinesLoadedAt = Date.now();
@@ -674,4 +683,140 @@ export async function runSmartPipeline({ env, ctx, pipelineOrId, input, vars = {
   });
   if (pipelineRuns.length > 25) pipelineRuns.length = 25;
   return record;
+}
+
+/**
+ * AI Feature & Evolution Synthesizer:
+ * Reads current skills, pipelines, live telemetry, and a user/system goal to draft
+ * a validated Skill or Multi-Stage Pipeline into staging (or apply immediately if approved).
+ */
+export async function synthesizeEvolutionFeature({ env, ctx, goal, kind = 'auto', autoApply = false }) {
+  const existingSkills = listSkills().map(s => s.id);
+  const existingPipes = listPipelines().map(p => p.id);
+  const evoSnap = getEvolutionSnapshot();
+  const status = getStatusSnapshot(env);
+
+  const schema = {
+    type: 'object',
+    required: ['kind', 'reason', 'confidence', 'payload'],
+    properties: {
+      kind: { type: 'string', enum: ['skill', 'pipeline'] },
+      reason: { type: 'string' },
+      confidence: { type: 'number' },
+      payload: { type: 'object' }
+    }
+  };
+
+  const targetKindHint = kind === 'skill'
+    ? 'Generate kind="skill" with payload { id, name, group ("coding"|"agent"|"assistant"|"text"), description, triggers (valid JS regex string without slashes), systemPrompt }.'
+    : (kind === 'pipeline'
+      ? 'Generate kind="pipeline" with payload { id, name, description, steps: [{ id, type ("llm"|"parallel"|"json"|"agent"), group, skill, promptTemplate }] }.'
+      : 'Choose kind="skill" for specialized domain expertise/prompt-trigger augmentation, or kind="pipeline" for multi-step sequential/parallel workflows.');
+
+  const prompt = [
+    'You are the Self-Evolution Architect for the Unified AI Gateway.',
+    targetKindHint,
+    `Existing skill ids (avoid collisions): ${existingSkills.join(', ')}`,
+    `Existing pipeline ids (avoid collisions): ${existingPipes.join(', ')}`,
+    `Top fast models: ${(status.modelLeaderboard || []).slice(0, 5).map(m => m.target).join(', ') || 'collecting'}`,
+    `Dynamic verified tool models: ${evoSnap.dynamicVerifiedTools.join(', ') || 'none yet'}`,
+    `Goal / Gap to synthesize: ${String(goal || 'Create a general reliability troubleshooting helper').slice(0, 1500)}`,
+    'Return strictly valid JSON matching the schema.'
+  ].join('\n');
+
+  const synthRes = await executeStructuredJson({
+    env,
+    ctx,
+    payload: {
+      model: 'agent',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.1,
+      max_tokens: 1800
+    },
+    forcedGroup: 'agent',
+    schema
+  });
+
+  if (!synthRes.ok || !synthRes.parsed) {
+    return { ok: false, status: synthRes.status || 503, error: synthRes.error || 'Synthesis failed' };
+  }
+
+  const draft = synthRes.parsed;
+  const resolvedKind = kind === 'skill' || kind === 'pipeline' ? kind : (draft.kind === 'pipeline' ? 'pipeline' : 'skill');
+  const p = draft.payload || {};
+
+  // Normalize payload invariants cleanly before staging or saving
+  let cleanPayload;
+  if (resolvedKind === 'pipeline') {
+    const rawId = String(p.id || `evo-pipe-${Date.now().toString(36)}`).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    const rawSteps = Array.isArray(p.steps) && p.steps.length ? p.steps : [
+      { id: 'analyze', type: 'llm', group: 'agent', promptTemplate: 'Analyze cleanly:\n{{input}}' },
+      { id: 'deliver', type: 'llm', group: 'assistant', promptTemplate: 'Produce the final actionable output from:\n{{prev}}' }
+    ];
+    cleanPayload = {
+      id: rawId,
+      name: String(p.name || rawId),
+      description: String(p.description || goal || '').slice(0, 300),
+      steps: rawSteps.map((s, i) => ({
+        id: String(s.id || `step_${i + 1}`),
+        type: ['llm', 'agent', 'json', 'parallel', 'router'].includes(s.type) ? s.type : 'llm',
+        group: s.group || 'auto',
+        ...(s.skill ? { skill: String(s.skill) } : {}),
+        ...(s.promptTemplate ? { promptTemplate: String(s.promptTemplate) } : { promptTemplate: '{{prev}}' }),
+        ...(Array.isArray(s.branches) ? { branches: s.branches } : {}),
+        ...(s.schema ? { schema: s.schema } : {})
+      }))
+    };
+  } else {
+    const rawId = String(p.id || `evo-skill-${Date.now().toString(36)}`).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+    cleanPayload = {
+      id: rawId,
+      name: String(p.name || rawId),
+      group: ['coding', 'agent', 'assistant', 'text'].includes(p.group) ? p.group : 'agent',
+      description: String(p.description || goal || '').slice(0, 300),
+      ...(typeof p.triggers === 'string' && p.triggers.trim() ? { triggers: p.triggers.trim() } : {}),
+      systemPrompt: String(p.systemPrompt || `You specialize in: ${goal}`).slice(0, 6000)
+    };
+  }
+
+  const staged = await stageEvolutionProposal(env, {
+    kind: resolvedKind,
+    title: cleanPayload.name || cleanPayload.id,
+    reason: draft.reason || 'AI-synthesized capability',
+    confidence: Number(draft.confidence || 0.85),
+    payload: cleanPayload,
+    status: autoApply ? 'approved' : 'pending'
+  });
+
+  let applied = null;
+  if (autoApply) {
+    applied = resolvedKind === 'pipeline'
+      ? await savePipeline(env, cleanPayload)
+      : await saveSkill(env, cleanPayload);
+  }
+
+  return {
+    ok: true,
+    provider: synthRes.provider,
+    model: synthRes.model,
+    autoApplied: Boolean(autoApply),
+    proposal: staged,
+    ...(applied ? { applied } : {})
+  };
+}
+
+export async function applyEvolutionProposalDecision(env, proposalId, decision = 'approve') {
+  const act = String(decision || '').toLowerCase() === 'reject' ? 'reject' : 'approve';
+  const resolved = await resolveEvolutionProposal(env, proposalId, act);
+  if (!resolved) return { ok: false, status: 404, error: `Proposal not found: ${proposalId}` };
+
+  let activated = null;
+  if (act === 'approve') {
+    if (resolved.kind === 'pipeline') {
+      activated = await savePipeline(env, resolved.payload);
+    } else if (resolved.kind === 'skill') {
+      activated = await saveSkill(env, resolved.payload);
+    }
+  }
+  return { ok: true, proposal: resolved, ...(activated ? { activated } : {}) };
 }

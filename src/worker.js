@@ -38,7 +38,11 @@ import {
   runServerManagerAction,
   checkGlobalRpmLimit,
   isEndpointEnabled,
-  getCacheEpoch
+  getCacheEpoch,
+  getEvolutionSnapshot,
+  runServerEvolutionCycle,
+  rollbackEvolution,
+  getConfigEpoch
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -110,7 +114,9 @@ import {
   savePipeline,
   deletePipeline,
   listPipelineRuns,
-  runSmartPipeline
+  runSmartPipeline,
+  synthesizeEvolutionFeature,
+  applyEvolutionProposalDecision
 } from './agent.js';
 
 const CORS_HEADERS = {
@@ -1054,7 +1060,7 @@ export default {
     }
 
     const mgrCfg = getServerManagerConfig();
-    const isAdminOrMeta = path.startsWith('/v1/admin') || path === '/v1/status' || path === '/v1/groups' || path === '/v1/models' || path.startsWith('/v1/models/') || path === '/v1/sync';
+    const isAdminOrMeta = path.startsWith('/v1/admin') || path === '/v1/status' || path === '/v1/groups' || path === '/v1/models' || path.startsWith('/v1/models/') || path === '/v1/sync' || path === '/v1/sync/clients';
     if (!isAdminOrMeta) {
       if (mgrCfg.maintenanceMode && request.headers.get('x-gateway-bypass-maintenance') !== 'true') {
         return jsonResponse({
@@ -1101,7 +1107,55 @@ export default {
     if (request.method === 'POST' && path === '/v1/sync') {
       if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
       const synced = await syncDynamicCatalog(env);
-      return jsonResponse({ ok: true, synced });
+      const evolved = await runServerEvolutionCycle(env);
+      return jsonResponse({ ok: true, synced, evolved: evolved.summary });
+    }
+
+    if (request.method === 'GET' && path === '/v1/sync/clients') {
+      const origin = new URL(request.url).origin;
+      const modelsList = buildModelsList();
+      const opencodeModels = {};
+      for (const m of modelsList.data || []) {
+        opencodeModels[m.id] = {
+          name: m.id === 'auto' ? 'Auto Mode (Smart Gateway Router)' : `${m.id} (${m.provider_label || m.owned_by})`,
+          limit: { context: m.context_length || 128000, output: m.max_output_tokens || 8192 }
+        };
+      }
+      return jsonResponse({
+        ok: true,
+        epoch: getConfigEpoch(),
+        syncedAt: new Date().toISOString(),
+        origin,
+        persona: getPersonaConfig(),
+        manager: getServerManagerConfig(),
+        evolution: getEvolutionSnapshot(),
+        counts: {
+          models: (modelsList.data || []).length,
+          skills: listSkills().length,
+          pipelines: listPipelines().length
+        },
+        skills: listSkills().map(s => ({ id: s.id, name: s.name, group: s.group, description: s.description })),
+        pipelines: listPipelines().map(p => ({ id: p.id, name: p.name, stepsCount: p.stepsCount, description: p.description })),
+        clients: {
+          opencode: {
+            providerId: 'cloudflare',
+            baseURL: `${origin}/v1`,
+            npm: '@ai-sdk/openai-compatible',
+            defaultModel: 'cloudflare/auto',
+            models: opencodeModels
+          },
+          anthropic: {
+            ANTHROPIC_BASE_URL: origin,
+            ANTHROPIC_MODEL: 'auto',
+            ANTHROPIC_SMALL_FAST_MODEL: 'text'
+          },
+          mcp: {
+            type: 'remote',
+            url: `${origin}/mcp`,
+            toolsCount: 11
+          }
+        }
+      });
     }
 
     if (path.startsWith('/v1/admin/')) {
@@ -1338,6 +1392,36 @@ export default {
       if (request.method === 'GET' && path === '/v1/admin/pipelines/runs') {
         const limit = Number(url.searchParams.get('limit')) || 20;
         return jsonResponse({ ok: true, runs: listPipelineRuns(limit) });
+      }
+      if (request.method === 'GET' && path === '/v1/admin/evolve') {
+        return jsonResponse({ ok: true, evolution: getEvolutionSnapshot() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/evolve/cycle') {
+        const res = await runServerEvolutionCycle(env);
+        return jsonResponse(res);
+      }
+      if (request.method === 'POST' && path === '/v1/admin/evolve/synthesize') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const res = await synthesizeEvolutionFeature({
+          env,
+          ctx,
+          goal: body?.goal || body?.prompt || '',
+          kind: body?.kind || 'auto',
+          autoApply: Boolean(body?.autoApply)
+        });
+        return jsonResponse(res, res.ok ? 200 : (res.status || 503));
+      }
+      if (request.method === 'POST' && path === '/v1/admin/evolve/resolve') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        if (!body?.id) return jsonResponse({ error: { message: 'proposal id is required' } }, 400);
+        const res = await applyEvolutionProposalDecision(env, body.id, body.decision || 'approve');
+        return jsonResponse(res, res.ok ? 200 : (res.status || 400));
+      }
+      if (request.method === 'POST' && path === '/v1/admin/evolve/rollback') {
+        const res = await rollbackEvolution(env);
+        return jsonResponse(res, res.ok ? 200 : 400);
       }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.
@@ -1671,9 +1755,18 @@ export default {
   },
 
   async scheduled(_event, env, ctx) {
+    await hydrateFromKV(env);
     await hydrateAlertsFromKV(env);
     await hydrateQuotaFromKV(env);
-    ctx.waitUntil(syncDynamicCatalog(env, ctx));
+    await hydrateSkillsAndMcpsFromKV(env);
+    await hydratePipelinesFromKV(env);
+    ctx.waitUntil((async () => {
+      await syncDynamicCatalog(env, ctx);
+      const evo = await runServerEvolutionCycle(env);
+      if (evo?.summary && (evo.summary.promoted.length > 0 || evo.summary.quarantined.length > 0)) {
+        await sendAlertNow('Gateway Evolution Digest', evo.summary).catch(() => {});
+      }
+    })());
     // PHASE 2: Check exhaustion alerts and send Telegram notifications
     const alerts = checkExhaustionAlerts();
     if (alerts.length > 0) {

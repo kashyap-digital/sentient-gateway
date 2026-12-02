@@ -3,9 +3,23 @@ import {
   routeEmbeddings
 } from './router.js';
 import { executeStructuredJson } from './structured.js';
-import { getStatusSnapshot, getServerManagerConfig, updateServerManagerConfig, runServerManagerAction } from './state.js';
+import {
+  getStatusSnapshot,
+  getServerManagerConfig,
+  updateServerManagerConfig,
+  runServerManagerAction,
+  getEvolutionSnapshot,
+  runServerEvolutionCycle,
+  rollbackEvolution
+} from './state.js';
 import { listSkills, getSkill, listRemoteMcps } from './skills.js';
-import { runGatewayAgentLoop, listPipelines, runSmartPipeline } from './agent.js';
+import {
+  runGatewayAgentLoop,
+  listPipelines,
+  runSmartPipeline,
+  synthesizeEvolutionFeature,
+  applyEvolutionProposalDecision
+} from './agent.js';
 
 const MCP_TOOLS = [
   {
@@ -118,6 +132,19 @@ const MCP_TOOLS = [
         input: { type: 'string', description: 'Input prompt or payload for stage 1' },
         vars: { type: 'object', description: 'Optional template variables' },
         list: { type: 'boolean', description: 'Set true to list all pipelines' }
+      }
+    }
+  },
+  {
+    name: 'gateway_evolve',
+    description: 'Server Evolution & Synthesis Engine: inspect evolution state, trigger telemetry-driven tool promotion/quarantine cycle, synthesize new Skills or Pipelines into staging, approve/reject proposals, or roll back.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['status', 'cycle', 'synthesize', 'approve', 'reject', 'rollback'], default: 'status' },
+        goal: { type: 'string', description: 'Feature/gap goal when mode=synthesize' },
+        kind: { type: 'string', enum: ['auto', 'skill', 'pipeline'], default: 'auto' },
+        proposalId: { type: 'string', description: 'Staged proposal id for approve/reject' }
       }
     }
   }
@@ -384,6 +411,37 @@ export async function handleMCPRequest(request, env, ctx, authCtx, routeChatFn) 
       return rpcResult(id, {
         content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
       });
+    }
+
+    if (toolName === 'gateway_evolve') {
+      const mode = String(args.mode || 'status').toLowerCase();
+      if (mode === 'status') {
+        return rpcResult(id, {
+          content: [{ type: 'text', text: JSON.stringify(getEvolutionSnapshot(), null, 2) }]
+        });
+      }
+      if (!authCtx?.isAdmin) {
+        return rpcError(id, -32003, 'Admin master token required for evolution mutations');
+      }
+      if (mode === 'cycle') {
+        const res = await runServerEvolutionCycle(env);
+        return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] });
+      }
+      if (mode === 'synthesize') {
+        const res = await synthesizeEvolutionFeature({ env, ctx, goal: args.goal || 'Reliability helper', kind: args.kind || 'auto' });
+        if (!res.ok) return rpcError(id, -32000, res.error || 'Synthesis failed');
+        return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] });
+      }
+      if (mode === 'approve' || mode === 'reject') {
+        const res = await applyEvolutionProposalDecision(env, args.proposalId, mode);
+        if (!res.ok) return rpcError(id, -32602, res.error || 'Proposal error');
+        return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] });
+      }
+      if (mode === 'rollback') {
+        const res = await rollbackEvolution(env);
+        return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] });
+      }
+      return rpcError(id, -32602, `Unknown evolution mode: ${mode}`);
     }
 
     return rpcError(id, -32601, `Unknown tool: ${toolName}`);

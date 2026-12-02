@@ -345,11 +345,17 @@ export async function saveSkill(env, input) {
   const id = String(input?.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
   if (!id) throw new Error('Valid skill id is required');
   if (!input?.systemPrompt) throw new Error('systemPrompt is required');
+  let safeTriggers;
+  if (typeof input.triggers === 'string' && input.triggers.trim()) {
+    const rawTrig = input.triggers.trim().slice(0, 260);
+    try { new RegExp(rawTrig, 'i'); safeTriggers = rawTrig; } catch {}
+  }
   const skill = {
     id,
     name: String(input.name || id).slice(0, 80),
     group: ['coding', 'agent', 'assistant', 'text'].includes(input.group) ? input.group : 'coding',
     description: String(input.description || '').slice(0, 300),
+    ...(safeTriggers ? { triggers: safeTriggers } : {}),
     systemPrompt: String(input.systemPrompt).slice(0, 8000),
     updatedAt: new Date().toISOString()
   };

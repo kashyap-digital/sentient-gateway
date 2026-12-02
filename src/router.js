@@ -23,7 +23,10 @@ import {
   clearSessionPin,
   recordModelPerf,
   getModelPerfScore,
-  getServerManagerConfig
+  getServerManagerConfig,
+  recordToolOutcome,
+  isDynamicallyVerifiedTool,
+  isToolQuarantined
 } from './state.js';
 import {
   callChatProvider,
@@ -235,16 +238,21 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
 
     const finalPool = filtered.length ? filtered : activeBase.filter(c => !isModelDead(c.provider, c.model));
 
-    // Adaptive sort controlled by Server Manager (routingMode, providerPriority, verifiedToolsOnly)
+    // Adaptive sort controlled by Server Manager & Dynamic Evolution Registry
     const rMode = mgr.routingMode || 'adaptive';
     const preferVerified = mgr.verifiedToolsOnly !== false && Boolean(intent?.hasTools);
-    const scored = finalPool.map((c, idx) => ({
-      c,
-      idx,
-      prio: priorityMap.get(c.provider) || 0,
-      score: rMode === 'quality' ? null : getModelPerfScore(c.provider, c.model, rMode),
-      verified: preferVerified && VERIFIED_TOOL_MODELS.has(`${c.provider}:${c.model}`) ? 1 : 0,
-    }));
+    const scored = finalPool.map((c, idx) => {
+      const mKey = `${c.provider}:${c.model}`;
+      const isQuarantined = Boolean(intent?.hasTools) && isToolQuarantined(c.provider, c.model);
+      const isVerified = preferVerified && !isQuarantined && (VERIFIED_TOOL_MODELS.has(mKey) || isDynamicallyVerifiedTool(c.provider, c.model));
+      return {
+        c,
+        idx,
+        prio: priorityMap.get(c.provider) || 0,
+        score: rMode === 'quality' ? null : getModelPerfScore(c.provider, c.model, rMode),
+        verified: isQuarantined ? -1 : (isVerified ? 1 : 0),
+      };
+    });
     scored.sort((a, b) => {
       if (a.verified !== b.verified) return b.verified - a.verified;
       if (a.prio !== b.prio) return b.prio - a.prio;
@@ -446,6 +454,7 @@ export async function routeChatCompletion({
           const errStr = String(res.error || '').toLowerCase();
           const isToolGenErr = res.status === 422 || /invalid tool generation|tool_use_failed|hallucinated|malformed json arguments/i.test(errStr);
           if (isToolGenErr) {
+            if (intent?.hasTools) recordToolOutcome(cand.provider, cand.model, { ok: false, hallucinated: true });
             attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'failover_tool_gen' });
             break;
           }
@@ -519,6 +528,7 @@ export async function routeChatCompletion({
         if (res.ok) {
           markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
           recordModelPerf(cand.provider, cand.model, { ok: true, latencyMs });
+          if (intent?.hasTools) recordToolOutcome(cand.provider, cand.model, { ok: true, hallucinated: false });
           recordQuotaUsage(env, ctx, {
             provider: cand.provider,
             slotIndex: slot.index,

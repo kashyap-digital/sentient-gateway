@@ -1080,6 +1080,48 @@ async function run() {
     }
   }
 
+  // 40. Server Evolution, Feature Synthesis & Unified Client Sync (/v1/sync/clients + /v1/admin/evolve/* + MCP gateway_evolve)
+  {
+    const syncRes = await api('/v1/sync/clients');
+    assert.equal(syncRes.status, 200);
+    const syncJson = await syncRes.json();
+    assert.ok(syncJson.epoch >= 1 && syncJson.clients?.opencode?.models?.auto);
+    assert.equal(syncJson.clients?.mcp?.toolsCount, 11);
+
+    const cycRes = await api('/v1/admin/evolve/cycle', { method: 'POST', body: {} });
+    assert.equal(cycRes.status, 200);
+    const cycJson = await cycRes.json();
+    assert.equal(cycJson.ok, true);
+    assert.ok(cycJson.summary?.verifiedCount > 0);
+
+    const synthRes = await api('/v1/admin/evolve/synthesize', {
+      body: { kind: 'skill', goal: 'Database connection-pool exhaustion advisor', autoApply: false }
+    });
+    assert.equal(synthRes.status, 200);
+    const synthJ = await synthRes.json();
+    assert.equal(synthJ.ok, true);
+    assert.equal(synthJ.proposal?.status, 'pending');
+    const createdSkillId = synthJ.proposal?.payload?.id;
+
+    try {
+      const appRes = await api('/v1/admin/evolve/resolve', {
+        body: { id: synthJ.proposal.id, decision: 'approve' }
+      });
+      assert.equal(appRes.status, 200);
+      const appJ = await appRes.json();
+      assert.equal(appJ.proposal?.status, 'approved');
+      assert.equal(appJ.activated?.id, createdSkillId);
+    } finally {
+      if (createdSkillId) await api(`/v1/skills/${encodeURIComponent(createdSkillId)}`, { method: 'DELETE' });
+    }
+
+    const mcpEvo = await api('/mcp', {
+      body: { jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'gateway_evolve', arguments: { mode: 'status' } } }
+    });
+    assert.equal(mcpEvo.status, 200);
+    console.log(`✓ Evolution & Synthesis [epoch=${cycJson.epoch}, verified=${cycJson.summary.verifiedCount}, synth+approve=${createdSkillId}, clientSync=${syncJson.counts?.models} models]`);
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

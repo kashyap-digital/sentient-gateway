@@ -265,6 +265,25 @@ export function renderDashboardHTML() {
   </div>
 
   <div class="card" style="margin-bottom:16px">
+    <h2>Evolution, Feature Synthesizer &amp; Client Sync (<code>evolution:v1</code>)</h2>
+    <div class="sub" style="margin-bottom:8px">Synchronizes tool telemetry, promotes/quarantines models safely, synthesizes new Skills/Pipelines via AI into staging, and exports live client sync bundles.</div>
+    <div id="evoSummary" class="sub" style="margin-bottom:8px">Connect to inspect evolution state.</div>
+    <label>Goal / Capability to Synthesize (Skill or Multi-Stage Pipeline)</label>
+    <div class="row">
+      <input id="evoGoal" placeholder="e.g. Kubernetes YAML validator skill, or Novel chapter consistency checker pipeline" style="flex:3;min-width:240px">
+      <select id="evoKind" style="flex:1;min-width:130px"><option value="auto">auto</option><option value="skill">skill</option><option value="pipeline">pipeline</option></select>
+    </div>
+    <div class="row">
+      <button onclick="synthesizeUI()">Synthesize Feature</button>
+      <button class="sec" onclick="runEvoCycleUI()">Run Evolution Cycle</button>
+      <button class="sec" onclick="rollbackEvoUI()">Rollback Snapshot</button>
+      <button class="sec" onclick="viewClientSyncUI()">View Client Sync Bundle</button>
+    </div>
+    <div id="evoStaging" class="sub" style="margin-top:10px"></div>
+    <pre id="evoOut" style="margin-top:8px">Ready.</pre>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
     <h2>Quota Manager &amp; Saver</h2>
     <div id="quotaInfo" class="sub">Loading quota state...</div>
     <div class="row">
@@ -385,6 +404,7 @@ async function refreshAll() {
     loadVTokens();
     loadSkillsAndMcps();
     loadManagerAndPipelines();
+    loadEvolutionUI();
   } catch (e) {
     $('connMsg').textContent = 'Error: ' + e.message;
   }
@@ -760,6 +780,68 @@ async function savePipelineUI() {
 async function delPipeline(id) {
   await fetch('/v1/pipelines/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
   loadManagerAndPipelines();
+}
+
+async function loadEvolutionUI() {
+  try {
+    const r = await fetch('/v1/admin/evolve', { headers: headers() });
+    if (!r.ok) return;
+    const j = await r.json();
+    const e = j.evolution || {};
+    $('evoSummary').textContent =
+      'Epoch v' + (e.epoch || 1) +
+      ' | Promoted Tool Models: ' + ((e.dynamicVerifiedTools || []).join(', ') || 'none') +
+      ' | Quarantined: ' + ((e.quarantinedToolModels || []).join(', ') || 'none') +
+      ' | Last Evolved: ' + (e.lastEvolvedAt || 'pending');
+    const items = e.staging || [];
+    $('evoStaging').innerHTML = items.slice(0, 8).map(p =>
+      '<div style="margin:4px 0;padding:6px;background:#0a0f1d;border-radius:6px">' +
+      '<b>[' + p.kind + '] ' + p.title + '</b> (' + p.status + ', conf ' + p.confidence + ') — ' + p.reason +
+      (p.status === 'pending'
+        ? ' <button style="margin:0 4px;padding:2px 8px" onclick="resolveEvoUI(\\'' + p.id + '\\',\\'approve\\')">Approve</button><button class="sec" style="margin:0;padding:2px 8px" onclick="resolveEvoUI(\\'' + p.id + '\\',\\'reject\\')">Reject</button>'
+        : '') +
+      '</div>'
+    ).join('') || 'No staged synthesis proposals yet.';
+  } catch {}
+}
+
+async function synthesizeUI() {
+  const goal = $('evoGoal').value.trim();
+  const kind = $('evoKind').value;
+  $('evoOut').textContent = 'Synthesizing capability via agent router...';
+  const r = await fetch('/v1/admin/evolve/synthesize', {
+    method: 'POST', headers: headers(), body: JSON.stringify({ goal, kind })
+  });
+  $('evoOut').textContent = JSON.stringify(await r.json(), null, 2);
+  loadEvolutionUI();
+}
+
+async function runEvoCycleUI() {
+  const r = await fetch('/v1/admin/evolve/cycle', { method: 'POST', headers: headers(), body: '{}' });
+  $('evoOut').textContent = JSON.stringify(await r.json(), null, 2);
+  loadEvolutionUI();
+}
+
+async function resolveEvoUI(id, decision) {
+  const r = await fetch('/v1/admin/evolve/resolve', {
+    method: 'POST', headers: headers(), body: JSON.stringify({ id, decision })
+  });
+  $('evoOut').textContent = JSON.stringify(await r.json(), null, 2);
+  loadEvolutionUI();
+  loadSkillsAndMcps();
+  loadManagerAndPipelines();
+}
+
+async function rollbackEvoUI() {
+  const r = await fetch('/v1/admin/evolve/rollback', { method: 'POST', headers: headers(), body: '{}' });
+  $('evoOut').textContent = JSON.stringify(await r.json(), null, 2);
+  loadEvolutionUI();
+}
+
+async function viewClientSyncUI() {
+  const r = await fetch('/v1/sync/clients', { headers: headers() });
+  const j = await r.json();
+  $('evoOut').textContent = JSON.stringify({ epoch: j.epoch, counts: j.counts, clients: j.clients }, null, 2);
 }
 </script>
 </body>

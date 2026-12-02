@@ -1,4 +1,4 @@
-import { PROVIDER_META } from './config.js';
+import { PROVIDER_META, WEAK_TOOL_MODELS, VERIFIED_TOOL_MODELS } from './config.js';
 import { isSlotResting, getSlotReqToday, getQuotaSnapshot, getKeyRpmLimit, setKeyRpmLimit, predictKeyExhaustion, getPredictedExhaustions, getUsageAnalytics, getProviderHealthReport, checkExhaustionAlerts, getAlertHistory, recordAnalytics, getAnalyticsHistory, setProviderBudget, recordBudgetUsage, getBudgetStatus, shouldDowngradeModel, setGlobalDailyBudget, getBudgetAlerts , kvWriteMaybe, noteKvRead } from './quota.js';
 
 const cooldowns = new Map();
@@ -104,18 +104,41 @@ let serverManagerConfig = {
 let cacheEpoch = 1;
 const globalRpmBucket = { windowStart: 0, count: 0 };
 
+const DEFAULT_EVOLUTION_STATE = {
+  epoch: 1,
+  dynamicVerifiedTools: [],   // ["provider:model"] auto-promoted from verified tool calls
+  quarantinedToolModels: [],  // ["provider:model"] auto-demoted after repeated hallucinations
+  toolStats: {},              // "provider:model" -> { ok, hallucinated, updatedAt }
+  staging: [],                // pending/approved/rejected synthesized proposals
+  history: [],                // ring buffer of snapshots for rollback
+  perfBaseline: {},           // persisted top EWMA perf baselines across edge isolates
+  lastEvolvedAt: null,
+  lastDigest: null
+};
+
+let evolutionState = {
+  ...DEFAULT_EVOLUTION_STATE,
+  dynamicVerifiedTools: [],
+  quarantinedToolModels: [],
+  toolStats: {},
+  staging: [],
+  history: [],
+  perfBaseline: {}
+};
+
 export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
-    noteKvRead(6);
-    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw] = await Promise.all([
+    noteKvRead(7);
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
       env.GATEWAY_KV.get('deadmodels:v1', 'json'),
       env.GATEWAY_KV.get('telemetry:v1', 'json'),
       env.GATEWAY_KV.get('tokens:v1', 'json'),
-      env.GATEWAY_KV.get('manager:v1', 'json')
+      env.GATEWAY_KV.get('manager:v1', 'json'),
+      env.GATEWAY_KV.get('evolution:v1', 'json')
     ]);
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
@@ -150,8 +173,197 @@ export async function hydrateFromKV(env) {
         }
       };
     }
+    if (evRaw && typeof evRaw === 'object') {
+      evolutionState = {
+        ...DEFAULT_EVOLUTION_STATE,
+        ...evRaw,
+        dynamicVerifiedTools: Array.isArray(evRaw.dynamicVerifiedTools) ? evRaw.dynamicVerifiedTools : [],
+        quarantinedToolModels: Array.isArray(evRaw.quarantinedToolModels) ? evRaw.quarantinedToolModels : [],
+        toolStats: evRaw.toolStats && typeof evRaw.toolStats === 'object' ? evRaw.toolStats : {},
+        staging: Array.isArray(evRaw.staging) ? evRaw.staging : [],
+        history: Array.isArray(evRaw.history) ? evRaw.history : [],
+        perfBaseline: evRaw.perfBaseline && typeof evRaw.perfBaseline === 'object' ? evRaw.perfBaseline : {}
+      };
+      // Warm-start EWMA scores on fresh isolates
+      for (const [k, v] of Object.entries(evolutionState.perfBaseline)) {
+        if (!modelPerf.has(k) && v && typeof v.ewmaLatencyMs === 'number') {
+          modelPerf.set(k, { samples: Math.min(v.samples || 1, 5), ewmaLatencyMs: v.ewmaLatencyMs, ewmaSuccess: v.ewmaSuccess ?? 1 });
+        }
+      }
+    }
     kvLoadedAt = Date.now();
   } catch {}
+}
+
+export function getConfigEpoch() {
+  return evolutionState.epoch || 1;
+}
+
+export function bumpConfigEpoch() {
+  evolutionState.epoch = (evolutionState.epoch || 1) + 1;
+  return evolutionState.epoch;
+}
+
+export function recordToolOutcome(provider, model, { ok = false, hallucinated = false } = {}) {
+  const key = `${provider}:${model}`;
+  const rec = evolutionState.toolStats[key] || { ok: 0, hallucinated: 0, updatedAt: null };
+  if (ok) rec.ok += 1;
+  if (hallucinated) rec.hallucinated += 1;
+  rec.updatedAt = new Date().toISOString();
+  evolutionState.toolStats[key] = rec;
+
+  // Immediate live safety demotion if a model hallucinates repeatedly inside the current isolate
+  if (hallucinated && rec.hallucinated >= 2 && rec.hallucinated > rec.ok) {
+    if (!evolutionState.quarantinedToolModels.includes(key)) {
+      evolutionState.quarantinedToolModels.push(key);
+    }
+    evolutionState.dynamicVerifiedTools = evolutionState.dynamicVerifiedTools.filter(x => x !== key);
+  } else if (ok && rec.ok >= 2 && rec.hallucinated === 0 && !WEAK_TOOL_MODELS.has(model) && !VERIFIED_TOOL_MODELS.has(key)) {
+    if (!evolutionState.dynamicVerifiedTools.includes(key)) {
+      evolutionState.dynamicVerifiedTools.push(key);
+    }
+    evolutionState.quarantinedToolModels = evolutionState.quarantinedToolModels.filter(x => x !== key);
+  }
+}
+
+export function isDynamicallyVerifiedTool(provider, model) {
+  return evolutionState.dynamicVerifiedTools.includes(`${provider}:${model}`);
+}
+
+export function isToolQuarantined(provider, model) {
+  return evolutionState.quarantinedToolModels.includes(`${provider}:${model}`);
+}
+
+export function getEvolutionSnapshot() {
+  return {
+    epoch: evolutionState.epoch || 1,
+    dynamicVerifiedTools: [...evolutionState.dynamicVerifiedTools],
+    quarantinedToolModels: [...evolutionState.quarantinedToolModels],
+    toolStats: { ...evolutionState.toolStats },
+    staging: [...evolutionState.staging],
+    history: [...evolutionState.history],
+    lastEvolvedAt: evolutionState.lastEvolvedAt,
+    lastDigest: evolutionState.lastDigest
+  };
+}
+
+async function persistEvolutionKV(env) {
+  if (!env?.GATEWAY_KV) return;
+  try {
+    await env.GATEWAY_KV.put('evolution:v1', JSON.stringify(evolutionState));
+    kvLoadedAt = Date.now();
+  } catch {}
+}
+
+export async function runServerEvolutionCycle(env, { autoPromote = true } = {}) {
+  const prevSnapshot = {
+    version: evolutionState.epoch || 1,
+    at: new Date().toISOString(),
+    dynamicVerifiedTools: [...evolutionState.dynamicVerifiedTools],
+    quarantinedToolModels: [...evolutionState.quarantinedToolModels]
+  };
+
+  const promoted = [];
+  const quarantined = [];
+
+  if (autoPromote) {
+    for (const [key, st] of Object.entries(evolutionState.toolStats || {})) {
+      const [prov, ...rest] = key.split(':');
+      const mod = rest.join(':');
+      const total = (st.ok || 0) + (st.hallucinated || 0);
+      if (total < 2) continue;
+      const rate = (st.ok || 0) / total;
+      if ((st.hallucinated || 0) >= 2 && rate < 0.5) {
+        if (!evolutionState.quarantinedToolModels.includes(key)) {
+          evolutionState.quarantinedToolModels.push(key);
+          quarantined.push(key);
+        }
+        evolutionState.dynamicVerifiedTools = evolutionState.dynamicVerifiedTools.filter(x => x !== key);
+      } else if ((st.ok || 0) >= 2 && rate >= 0.85 && !WEAK_TOOL_MODELS.has(mod) && !VERIFIED_TOOL_MODELS.has(key)) {
+        if (!evolutionState.dynamicVerifiedTools.includes(key)) {
+          evolutionState.dynamicVerifiedTools.push(key);
+          promoted.push(key);
+        }
+        evolutionState.quarantinedToolModels = evolutionState.quarantinedToolModels.filter(x => x !== key);
+      }
+      // Clear quarantine if recent telemetry is recovered (>=5 ok vs <=1 hallucinated)
+      if ((st.ok || 0) >= 5 && rate >= 0.85 && evolutionState.quarantinedToolModels.includes(key)) {
+        evolutionState.quarantinedToolModels = evolutionState.quarantinedToolModels.filter(x => x !== key);
+      }
+    }
+  }
+
+  // Snapshot top 25 EWMA baselines so cold isolates inherit routing speeds
+  const topPerf = [...modelPerf.entries()]
+    .filter(([, v]) => v.samples > 0)
+    .sort((a, b) => (b[1].ewmaSuccess * 1000 - b[1].ewmaLatencyMs / 20) - (a[1].ewmaSuccess * 1000 - a[1].ewmaLatencyMs / 20))
+    .slice(0, 25);
+  const nextBaseline = {};
+  for (const [k, v] of topPerf) nextBaseline[k] = v;
+  evolutionState.perfBaseline = nextBaseline;
+
+  const summary = {
+    at: new Date().toISOString(),
+    promoted,
+    quarantined,
+    verifiedCount: VERIFIED_TOOL_MODELS.size + evolutionState.dynamicVerifiedTools.length,
+    quarantinedCount: evolutionState.quarantinedToolModels.length,
+    catalogModels: Object.values(dynamicCatalog.liveProviderModels || {}).reduce((acc, a) => acc + (a?.length || 0), 0),
+    topFastModel: topPerf[0]?.[0] || null,
+    pendingProposals: evolutionState.staging.filter(p => p.status === 'pending').length
+  };
+
+  if (promoted.length || quarantined.length || !evolutionState.history.length) {
+    evolutionState.history.unshift({ ...prevSnapshot, summary });
+    if (evolutionState.history.length > 15) evolutionState.history.length = 15;
+  }
+
+  evolutionState.epoch = (evolutionState.epoch || 1) + 1;
+  evolutionState.lastEvolvedAt = summary.at;
+  evolutionState.lastDigest = summary;
+
+  await persistEvolutionKV(env);
+  return { ok: true, epoch: evolutionState.epoch, summary, snapshot: getEvolutionSnapshot() };
+}
+
+export async function stageEvolutionProposal(env, proposal) {
+  const item = {
+    id: `evo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    kind: proposal.kind || 'skill',
+    title: String(proposal.title || proposal.payload?.name || proposal.payload?.id || 'Synthesized Feature').slice(0, 100),
+    reason: String(proposal.reason || 'Synthesized from server goal/telemetry').slice(0, 300),
+    confidence: Number(proposal.confidence || 0.85),
+    payload: proposal.payload,
+    status: proposal.status || 'pending',
+    createdAt: new Date().toISOString()
+  };
+  evolutionState.staging.unshift(item);
+  if (evolutionState.staging.length > 25) evolutionState.staging.length = 25;
+  evolutionState.epoch = (evolutionState.epoch || 1) + 1;
+  await persistEvolutionKV(env);
+  return item;
+}
+
+export async function resolveEvolutionProposal(env, proposalId, decision) {
+  const idx = evolutionState.staging.findIndex(p => p.id === proposalId);
+  if (idx === -1) return null;
+  const item = evolutionState.staging[idx];
+  item.status = decision === 'approve' ? 'approved' : 'rejected';
+  item.resolvedAt = new Date().toISOString();
+  evolutionState.epoch = (evolutionState.epoch || 1) + 1;
+  await persistEvolutionKV(env);
+  return item;
+}
+
+export async function rollbackEvolution(env) {
+  const snap = evolutionState.history.shift();
+  if (!snap) return { ok: false, error: 'No evolution snapshot available to roll back' };
+  evolutionState.dynamicVerifiedTools = [...(snap.dynamicVerifiedTools || [])];
+  evolutionState.quarantinedToolModels = [...(snap.quarantinedToolModels || [])];
+  evolutionState.epoch = (evolutionState.epoch || 1) + 1;
+  evolutionState.lastEvolvedAt = new Date().toISOString();
+  await persistEvolutionKV(env);
+  return { ok: true, restoredFrom: snap.at, snapshot: getEvolutionSnapshot() };
 }
 
 export function getServerManagerConfig() {
@@ -938,6 +1150,13 @@ export function getStatusSnapshot(env) {
       kvState: Boolean(env?.GATEWAY_KV)
     },
     serverManager: getServerManagerConfig(),
+    evolution: {
+      epoch: getConfigEpoch(),
+      dynamicVerifiedCount: evolutionState.dynamicVerifiedTools.length,
+      quarantinedCount: evolutionState.quarantinedToolModels.length,
+      pendingProposals: evolutionState.staging.filter(p => p.status === 'pending').length,
+      lastEvolvedAt: evolutionState.lastEvolvedAt
+    },
     telemetry,
     quota: getQuotaSnapshot(),
     activeStickySessions: sessionPins.size,

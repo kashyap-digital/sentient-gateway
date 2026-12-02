@@ -525,6 +525,20 @@ export async function routeChatCompletion({
           }
         }
 
+        // Enforce required/explicit tool_choice: if a model returns plain text instead of a tool call,
+        // treat as 422 and fail over to the next verified candidate.
+        if (res.ok && !res.stream && perCandPayload.tool_choice) {
+          const tcCfg = perCandPayload.tool_choice;
+          const isForcedTool = tcCfg === 'required' || tcCfg === 'any'
+            || tcCfg?.type === 'tool' || tcCfg?.type === 'function' || tcCfg?.type === 'any';
+          const gotCalls = res.json?.choices?.[0]?.message?.tool_calls;
+          if (isForcedTool && (!Array.isArray(gotCalls) || gotCalls.length === 0)) {
+            if (intent?.hasTools) recordToolOutcome(cand.provider, cand.model, { ok: false, hallucinated: true });
+            attempts.push({ provider: cand.provider, model: cand.model, status: 422, recovery: 'failover_ignored_tool_choice' });
+            break;
+          }
+        }
+
         if (res.ok) {
           markKeyResult(cand.provider, slot.index, { ok: true, status: 200, latencyMs });
           recordModelPerf(cand.provider, cand.model, { ok: true, latencyMs });

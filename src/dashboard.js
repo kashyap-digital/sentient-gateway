@@ -175,6 +175,96 @@ export function renderDashboardHTML() {
   </div>
 
   <div class="card" style="margin-bottom:16px">
+    <h2>Whole-Server Manager &amp; Live Control Plane</h2>
+    <div class="sub" style="margin-bottom:8px">Master switches controlling every server subsystem, routing strategy, safety guardrails, endpoints, and instant maintenance actions.</div>
+    <div class="grid" style="margin-bottom:8px">
+      <div>
+        <label>Server Routing Mode</label>
+        <select id="mgrRoutingMode">
+          <option value="adaptive">adaptive — Balanced EWMA Latency + Success</option>
+          <option value="fastest">fastest — Aggressively Lowest Latency First</option>
+          <option value="resilient">resilient — Highest Reliability / Success Rate First</option>
+          <option value="quality">quality — Curated Frontier Order</option>
+        </select>
+        <label>Default Persona &amp; Auto-Skills</label>
+        <div class="row">
+          <select id="mgrPersona" style="flex:1"><option value="kawaii">kawaii (Cute &amp; Smart ✿)</option><option value="off">off (Neutral)</option></select>
+          <select id="mgrAutoSkills" style="flex:1"><option value="true">Auto-Skills: ON</option><option value="false">Auto-Skills: OFF</option></select>
+        </div>
+        <label>Disabled Providers (comma-separated, e.g. puter,workers_ai)</label>
+        <input id="mgrDisabledProv" placeholder="none">
+        <label>Provider Priority Boost (comma-separated, e.g. groq,cohere)</label>
+        <input id="mgrPriorityProv" placeholder="auto">
+      </div>
+      <div>
+        <label>Global RPM Limit (0 = unlimited) / Timeout ms / Max Candidates</label>
+        <div class="row">
+          <input id="mgrGlobalRpm" type="number" value="0" placeholder="Global RPM" style="flex:1">
+          <input id="mgrTimeoutMs" type="number" value="20000" placeholder="Timeout ms" style="flex:1">
+          <input id="mgrMaxCands" type="number" value="12" placeholder="Max Cands" style="flex:1">
+        </div>
+        <label>Global Flags (checked = active)</label>
+        <div class="row" style="gap:12px;font-size:0.83rem;margin-top:4px">
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrMaint" type="checkbox" style="width:auto"> Maintenance Mode</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrForceAuto" type="checkbox" style="width:auto"> Force Auto Mode</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrEdgeCache" type="checkbox" checked style="width:auto"> Edge Cache</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrSemCache" type="checkbox" checked style="width:auto"> Semantic Cache</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrRedact" type="checkbox" checked style="width:auto"> Secret Redact</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrVerified" type="checkbox" checked style="width:auto"> Verified Tools Gate</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="mgrLowReason" type="checkbox" checked style="width:auto"> Fast Thinking</label>
+        </div>
+        <label>Enabled Endpoints</label>
+        <div class="row" style="gap:10px;font-size:0.82rem;margin-top:4px">
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_chat" type="checkbox" checked style="width:auto"> chat</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_anthropic" type="checkbox" checked style="width:auto"> anthropic</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_responses" type="checkbox" checked style="width:auto"> responses</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_agent" type="checkbox" checked style="width:auto"> agent</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_pipelines" type="checkbox" checked style="width:auto"> pipelines</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_mcp" type="checkbox" checked style="width:auto"> mcp</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_pics" type="checkbox" checked style="width:auto"> pics</label>
+          <label style="margin:0;display:inline-flex;align-items:center;gap:4px"><input id="ep_videos" type="checkbox" checked style="width:auto"> videos</label>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <button onclick="saveManagerUI()">Apply Whole-Server Policy</button>
+      <button class="sec" onclick="mgrAction('clear_cooldowns')">Clear All Cooldowns</button>
+      <button class="sec" onclick="mgrAction('clear_dead_models')">Reset Dead Models</button>
+      <button class="sec" onclick="mgrAction('clear_sticky_sessions')">Clear Sticky Pins</button>
+      <button class="sec" onclick="mgrAction('flush_cache')">Flush Edge Cache</button>
+      <button class="sec" onclick="mgrAction('reset_telemetry')">Reset Telemetry</button>
+    </div>
+    <pre id="mgrOut" style="margin-top:10px">Manager synced.</pre>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Smart Pipeline Runner</h2>
+      <div class="sub" style="margin-bottom:6px">Execute multi-stage pipelines (parallel branches, skill chaining, structured JSON &amp; agents).</div>
+      <label>Pipeline</label>
+      <select id="pipeSelect"></select>
+      <label>Input Prompt / Payload</label>
+      <textarea id="pipeInput" placeholder="Enter code, feature idea, or problem to run through multi-stage pipeline..."></textarea>
+      <button onclick="runPipelineUI()">Run Smart Pipeline</button>
+      <div id="pipeMeta" class="sub" style="margin-top:8px"></div>
+      <pre id="pipeOut" style="margin-top:8px">Ready.</pre>
+    </div>
+
+    <div class="card">
+      <h2>Create / Manage Custom Pipelines</h2>
+      <div class="sub" style="margin-bottom:6px">Save custom multi-stage workflows in Cloudflare KV (supports <code>llm</code>, <code>parallel</code>, <code>json</code>, <code>agent</code>).</div>
+      <label>Pipeline ID</label>
+      <input id="pipeNewId" placeholder="e.g. pr-release-check">
+      <label>Pipeline Name</label>
+      <input id="pipeNewName" placeholder="PR Release Readiness">
+      <label>Steps JSON</label>
+      <textarea id="pipeNewSteps">[{"id":"s1","type":"llm","group":"coding","skill":"code-review","promptTemplate":"Summarize risks in:\n{{input}}"},{"id":"s2","type":"json","group":"agent","promptTemplate":"Output JSON {ready:boolean,notes:string} from:\n{{prev}}"}]</textarea>
+      <button onclick="savePipelineUI()">Save Pipeline</button>
+      <div id="pipeList" class="sub" style="margin-top:10px"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
     <h2>Quota Manager &amp; Saver</h2>
     <div id="quotaInfo" class="sub">Loading quota state...</div>
     <div class="row">
@@ -294,6 +384,7 @@ async function refreshAll() {
     $('auditRows').innerHTML = aRows || '<tr><td colspan="6" style="color:#8b99c2">No requests logged on this isolate yet.</td></tr>';
     loadVTokens();
     loadSkillsAndMcps();
+    loadManagerAndPipelines();
   } catch (e) {
     $('connMsg').textContent = 'Error: ' + e.message;
   }
@@ -558,6 +649,118 @@ async function saveKVKeys() {
   }
 
   if ($('token').value) { refreshAll(); refreshAnalytics(); }
+
+async function loadManagerAndPipelines() {
+  try {
+    const [mr, pr] = await Promise.all([
+      fetch('/v1/admin/manager', { headers: headers() }),
+      fetch('/v1/pipelines', { headers: headers() })
+    ]);
+    if (mr.ok) {
+      const mj = await mr.json();
+      const m = mj.manager || {};
+      $('mgrRoutingMode').value = m.routingMode || 'adaptive';
+      $('mgrPersona').value = mj.persona?.defaultPersona || 'off';
+      $('mgrAutoSkills').value = String(mj.persona?.autoSkills !== false);
+      $('mgrDisabledProv').value = (m.disabledProviders || []).join(', ');
+      $('mgrPriorityProv').value = (m.providerPriority || []).join(', ');
+      $('mgrGlobalRpm').value = m.globalRpmLimit || 0;
+      $('mgrTimeoutMs').value = m.defaultTimeoutMs || 20000;
+      $('mgrMaxCands').value = m.maxCandidatesPerRequest || 12;
+      $('mgrMaint').checked = Boolean(m.maintenanceMode);
+      $('mgrForceAuto').checked = Boolean(m.forceAutoMode);
+      $('mgrEdgeCache').checked = m.edgeCacheEnabled !== false;
+      $('mgrSemCache').checked = m.semanticCacheEnabled !== false;
+      $('mgrRedact').checked = m.secretRedactionEnabled !== false;
+      $('mgrVerified').checked = m.verifiedToolsOnly !== false;
+      $('mgrLowReason').checked = m.autoReasoningLow !== false;
+      for (const k of ['chat', 'anthropic', 'responses', 'agent', 'pipelines', 'mcp', 'pics', 'videos']) {
+        const el = $('ep_' + k);
+        if (el) el.checked = m.enabledEndpoints?.[k] !== false;
+      }
+      $('mgrOut').textContent = 'Epoch v' + (m.cacheEpoch || 1) + ' | Routing=' + m.routingMode + ' | Maint=' + (m.maintenanceMode ? 'ON' : 'OFF') + (m.updatedAt ? (' | Updated ' + m.updatedAt) : '');
+    }
+    if (pr.ok) {
+      const pj = await pr.json();
+      const list = pj.pipelines || [];
+      const sel = $('pipeSelect');
+      const cur = sel.value;
+      sel.innerHTML = list.map(p => '<option value="' + p.id + '">' + p.id + ' (' + p.stepsCount + ' steps) — ' + p.name + '</option>').join('');
+      if (cur && list.some(p => p.id === cur)) sel.value = cur;
+      $('pipeList').innerHTML = list.map(p =>
+        '<div>• <b>' + p.id + '</b> (' + p.stepsCount + ' steps)' + (p.builtin ? ' [built-in]' : ' <button class="sec" style="margin:2px;padding:2px 8px" onclick="delPipeline(\\'' + p.id + '\\')">Delete</button>') + ' — ' + (p.description || '') + '</div>'
+      ).join('');
+    }
+  } catch {}
+}
+
+async function saveManagerUI() {
+  const enabledEndpoints = {};
+  for (const k of ['chat', 'anthropic', 'responses', 'agent', 'pipelines', 'mcp', 'pics', 'videos']) {
+    const el = $('ep_' + k);
+    if (el) enabledEndpoints[k] = el.checked;
+  }
+  const body = {
+    routingMode: $('mgrRoutingMode').value,
+    maintenanceMode: $('mgrMaint').checked,
+    forceAutoMode: $('mgrForceAuto').checked,
+    edgeCacheEnabled: $('mgrEdgeCache').checked,
+    semanticCacheEnabled: $('mgrSemCache').checked,
+    secretRedactionEnabled: $('mgrRedact').checked,
+    verifiedToolsOnly: $('mgrVerified').checked,
+    autoReasoningLow: $('mgrLowReason').checked,
+    globalRpmLimit: Number($('mgrGlobalRpm').value) || 0,
+    defaultTimeoutMs: Number($('mgrTimeoutMs').value) || 20000,
+    maxCandidatesPerRequest: Number($('mgrMaxCands').value) || 12,
+    disabledProviders: $('mgrDisabledProv').value.split(',').map(s => s.trim()).filter(Boolean),
+    providerPriority: $('mgrPriorityProv').value.split(',').map(s => s.trim()).filter(Boolean),
+    enabledEndpoints,
+    persona: {
+      defaultPersona: $('mgrPersona').value === 'off' ? null : $('mgrPersona').value,
+      autoSkills: $('mgrAutoSkills').value === 'true'
+    }
+  };
+  const r = await fetch('/v1/admin/manager', { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+  $('mgrOut').textContent = JSON.stringify(await r.json(), null, 2);
+  refreshAll();
+}
+
+async function mgrAction(action) {
+  const r = await fetch('/v1/admin/manager/action', { method: 'POST', headers: headers(), body: JSON.stringify({ action }) });
+  $('mgrOut').textContent = JSON.stringify(await r.json(), null, 2);
+  refreshAll();
+}
+
+async function runPipelineUI() {
+  const id = $('pipeSelect').value;
+  const input = $('pipeInput').value.trim();
+  if (!id) return;
+  $('pipeMeta').textContent = 'Running pipeline ' + id + '...';
+  $('pipeOut').textContent = '';
+  const r = await fetch('/v1/pipelines/' + encodeURIComponent(id) + '/run', {
+    method: 'POST', headers: headers(), body: JSON.stringify({ input })
+  });
+  const j = await r.json();
+  $('pipeMeta').textContent = j.ok ? ('Done in ' + j.durationMs + 'ms | Steps: ' + j.stepsExecuted) : ('Failed (' + r.status + ')');
+  $('pipeOut').textContent = j.ok ? (j.output + '\\n\\n--- Trace ---\\n' + JSON.stringify(j.trace, null, 2)) : JSON.stringify(j, null, 2);
+  loadManagerAndPipelines();
+}
+
+async function savePipelineUI() {
+  let steps;
+  try { steps = JSON.parse($('pipeNewSteps').value); } catch (e) { $('pipeOut').textContent = 'Invalid Steps JSON: ' + e.message; return; }
+  const r = await fetch('/v1/pipelines', {
+    method: 'POST', headers: headers(),
+    body: JSON.stringify({ id: $('pipeNewId').value.trim(), name: $('pipeNewName').value.trim(), steps })
+  });
+  $('pipeOut').textContent = JSON.stringify(await r.json(), null, 2);
+  loadManagerAndPipelines();
+}
+
+async function delPipeline(id) {
+  await fetch('/v1/pipelines/' + encodeURIComponent(id), { method: 'DELETE', headers: headers() });
+  loadManagerAndPipelines();
+}
 </script>
 </body>
 </html>`;

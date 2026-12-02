@@ -63,17 +63,59 @@ let abTestConfig = {
 let kvLoadedAt = 0;
 const KV_REFRESH_MS = 300_000; // PHASE 9: was 60s — KV free tier is 100k reads/day
 
+const DEFAULT_SERVER_MANAGER = {
+  maintenanceMode: false,
+  maintenanceMessage: 'Gateway is temporarily in maintenance mode.',
+  enabledEndpoints: {
+    chat: true,
+    anthropic: true,
+    responses: true,
+    agent: true,
+    pipelines: true,
+    mcp: true,
+    pics: true,
+    videos: true,
+    embeddings: true,
+    audio: true,
+    structured: true,
+    vision: true
+  },
+  routingMode: 'adaptive',
+  forceAutoMode: false,
+  disabledProviders: [],
+  providerPriority: [],
+  maxCandidatesPerRequest: 12,
+  defaultTimeoutMs: 20000,
+  streamTtfbBaseMs: 12000,
+  edgeCacheEnabled: true,
+  semanticCacheEnabled: true,
+  secretRedactionEnabled: true,
+  loopGuardEnabled: true,
+  verifiedToolsOnly: true,
+  autoReasoningLow: true,
+  globalRpmLimit: 0,
+  updatedAt: null
+};
+
+let serverManagerConfig = {
+  ...DEFAULT_SERVER_MANAGER,
+  enabledEndpoints: { ...DEFAULT_SERVER_MANAGER.enabledEndpoints }
+};
+let cacheEpoch = 1;
+const globalRpmBucket = { windowStart: 0, count: 0 };
+
 export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
-    noteKvRead(5);
-    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw] = await Promise.all([
+    noteKvRead(6);
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
       env.GATEWAY_KV.get('deadmodels:v1', 'json'),
       env.GATEWAY_KV.get('telemetry:v1', 'json'),
-      env.GATEWAY_KV.get('tokens:v1', 'json')
+      env.GATEWAY_KV.get('tokens:v1', 'json'),
+      env.GATEWAY_KV.get('manager:v1', 'json')
     ]);
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
@@ -98,8 +140,164 @@ export async function hydrateFromKV(env) {
     if (tokRaw && typeof tokRaw === 'object') {
       virtualTokens = tokRaw;
     }
+    if (mgrRaw && typeof mgrRaw === 'object') {
+      serverManagerConfig = {
+        ...DEFAULT_SERVER_MANAGER,
+        ...mgrRaw,
+        enabledEndpoints: {
+          ...DEFAULT_SERVER_MANAGER.enabledEndpoints,
+          ...(mgrRaw.enabledEndpoints || {})
+        }
+      };
+    }
     kvLoadedAt = Date.now();
   } catch {}
+}
+
+export function getServerManagerConfig() {
+  return {
+    ...serverManagerConfig,
+    enabledEndpoints: { ...serverManagerConfig.enabledEndpoints },
+    disabledProviders: [...(serverManagerConfig.disabledProviders || [])],
+    providerPriority: [...(serverManagerConfig.providerPriority || [])],
+    cacheEpoch
+  };
+}
+
+export function getCacheEpoch() {
+  return cacheEpoch;
+}
+
+export function isEndpointEnabled(key) {
+  return serverManagerConfig.enabledEndpoints?.[key] !== false;
+}
+
+export function checkGlobalRpmLimit() {
+  const limit = Number(serverManagerConfig.globalRpmLimit || 0);
+  if (!limit || limit <= 0) return { allowed: true };
+  const now = Date.now();
+  if (now - globalRpmBucket.windowStart > 60_000) {
+    globalRpmBucket.windowStart = now;
+    globalRpmBucket.count = 0;
+  }
+  globalRpmBucket.count += 1;
+  if (globalRpmBucket.count > limit) {
+    return { allowed: false, limit, current: globalRpmBucket.count };
+  }
+  return { allowed: true, limit, current: globalRpmBucket.count };
+}
+
+export async function updateServerManagerConfig(env, patch = {}) {
+  const next = { ...serverManagerConfig };
+  const boolKeys = [
+    'maintenanceMode', 'forceAutoMode', 'edgeCacheEnabled', 'semanticCacheEnabled',
+    'secretRedactionEnabled', 'loopGuardEnabled', 'verifiedToolsOnly', 'autoReasoningLow'
+  ];
+  for (const bk of boolKeys) {
+    if (patch[bk] !== undefined) next[bk] = Boolean(patch[bk]);
+  }
+  if (patch.maintenanceMessage !== undefined) {
+    next.maintenanceMessage = String(patch.maintenanceMessage || DEFAULT_SERVER_MANAGER.maintenanceMessage).slice(0, 300);
+  }
+  if (['adaptive', 'fastest', 'quality', 'resilient'].includes(patch.routingMode)) {
+    next.routingMode = patch.routingMode;
+  }
+  if (Array.isArray(patch.disabledProviders)) {
+    next.disabledProviders = [...new Set(patch.disabledProviders.map(s => String(s).trim()).filter(Boolean))];
+  }
+  if (Array.isArray(patch.providerPriority)) {
+    next.providerPriority = [...new Set(patch.providerPriority.map(s => String(s).trim()).filter(Boolean))];
+  }
+  if (patch.maxCandidatesPerRequest !== undefined) {
+    const n = Number(patch.maxCandidatesPerRequest);
+    if (Number.isFinite(n)) next.maxCandidatesPerRequest = Math.min(24, Math.max(1, Math.trunc(n)));
+  }
+  if (patch.defaultTimeoutMs !== undefined) {
+    const n = Number(patch.defaultTimeoutMs);
+    if (Number.isFinite(n)) next.defaultTimeoutMs = Math.min(60000, Math.max(3000, Math.trunc(n)));
+  }
+  if (patch.streamTtfbBaseMs !== undefined) {
+    const n = Number(patch.streamTtfbBaseMs);
+    if (Number.isFinite(n)) next.streamTtfbBaseMs = Math.min(45000, Math.max(3000, Math.trunc(n)));
+  }
+  if (patch.globalRpmLimit !== undefined) {
+    const n = Number(patch.globalRpmLimit);
+    if (Number.isFinite(n)) next.globalRpmLimit = Math.max(0, Math.trunc(n));
+  }
+  if (patch.enabledEndpoints && typeof patch.enabledEndpoints === 'object') {
+    const ep = { ...next.enabledEndpoints };
+    for (const k of Object.keys(DEFAULT_SERVER_MANAGER.enabledEndpoints)) {
+      if (patch.enabledEndpoints[k] !== undefined) ep[k] = Boolean(patch.enabledEndpoints[k]);
+    }
+    next.enabledEndpoints = ep;
+  }
+  next.updatedAt = new Date().toISOString();
+  serverManagerConfig = next;
+
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('manager:v1', JSON.stringify(serverManagerConfig));
+    kvLoadedAt = Date.now();
+  }
+  return getServerManagerConfig();
+}
+
+export async function runServerManagerAction(env, action, params = {}) {
+  const act = String(action || '').trim().toLowerCase();
+  if (act === 'clear_cooldowns') {
+    const prov = params?.provider ? String(params.provider).trim() : null;
+    let cleared = 0;
+    for (const k of [...cooldowns.keys()]) {
+      if (!prov || k.startsWith(`${prov}#`)) {
+        cooldowns.delete(k);
+        cleared++;
+      }
+    }
+    return { ok: true, action: act, cleared, provider: prov || 'all' };
+  }
+  if (act === 'clear_dead_models') {
+    const count = deadModels.size;
+    deadModels.clear();
+    if (env?.GATEWAY_KV) {
+      await env.GATEWAY_KV.put('deadmodels:v1', JSON.stringify({}));
+    }
+    return { ok: true, action: act, cleared: count };
+  }
+  if (act === 'clear_sticky_sessions') {
+    const count = sessionPins.size;
+    sessionPins.clear();
+    return { ok: true, action: act, cleared: count };
+  }
+  if (act === 'flush_cache') {
+    cacheEpoch += 1;
+    return { ok: true, action: act, cacheEpoch };
+  }
+  if (act === 'reset_telemetry') {
+    telemetry = { totalRequests: 0, ok: 0, fail: 0, cacheHits: 0, promptTokens: 0, completionTokens: 0, byGroup: {} };
+    modelPerf.clear();
+    stats.clear();
+    if (env?.GATEWAY_KV) {
+      await env.GATEWAY_KV.put('telemetry:v1', JSON.stringify(telemetry));
+    }
+    return { ok: true, action: act };
+  }
+  if (act === 'flush_logs') {
+    recentLogs.length = 0;
+    securityAuditLog.length = 0;
+    anomalyState.anomalies.length = 0;
+    return { ok: true, action: act };
+  }
+  if (act === 'reset_defaults') {
+    serverManagerConfig = {
+      ...DEFAULT_SERVER_MANAGER,
+      enabledEndpoints: { ...DEFAULT_SERVER_MANAGER.enabledEndpoints },
+      updatedAt: new Date().toISOString()
+    };
+    if (env?.GATEWAY_KV) {
+      await env.GATEWAY_KV.put('manager:v1', JSON.stringify(serverManagerConfig));
+    }
+    return { ok: true, action: act, config: getServerManagerConfig() };
+  }
+  throw new Error(`Unknown server manager action: ${action}`);
 }
 
 export function isModelDead(provider, model) {
@@ -341,9 +539,15 @@ export function recordModelPerf(provider, model, { ok, latencyMs }) {
   });
 }
 
-export function getModelPerfScore(provider, model) {
+export function getModelPerfScore(provider, model, routingMode = 'adaptive') {
   const p = modelPerf.get(`${provider}::${model}`);
   if (!p || p.samples === 0) return null;
+  if (routingMode === 'fastest') {
+    return p.ewmaSuccess * 400 - Math.min(p.ewmaLatencyMs, 15000) / 5;
+  }
+  if (routingMode === 'resilient') {
+    return p.ewmaSuccess * 2000 - Math.min(p.ewmaLatencyMs, 15000) / 40;
+  }
   // Higher is better: heavily rewards success rate, gently prefers faster models
   return p.ewmaSuccess * 1000 - Math.min(p.ewmaLatencyMs, 15000) / 20;
 }
@@ -733,6 +937,7 @@ export function getStatusSnapshot(env) {
       workersAI: Boolean(env?.AI),
       kvState: Boolean(env?.GATEWAY_KV)
     },
+    serverManager: getServerManagerConfig(),
     telemetry,
     quota: getQuotaSnapshot(),
     activeStickySessions: sessionPins.size,

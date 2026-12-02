@@ -32,7 +32,13 @@ import {
   verifyClientToken,
   listVirtualTokens,
   createVirtualToken,
-  revokeVirtualToken
+  revokeVirtualToken,
+  getServerManagerConfig,
+  updateServerManagerConfig,
+  runServerManagerAction,
+  checkGlobalRpmLimit,
+  isEndpointEnabled,
+  getCacheEpoch
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -95,7 +101,17 @@ import {
   saveRemoteMcp,
   deleteRemoteMcp
 } from './skills.js';
-import { runGatewayAgentLoop } from './agent.js';
+import {
+  runGatewayAgentLoop,
+  DEFAULT_PIPELINES,
+  hydratePipelinesFromKV,
+  listPipelines,
+  getPipeline,
+  savePipeline,
+  deletePipeline,
+  listPipelineRuns,
+  runSmartPipeline
+} from './agent.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -465,10 +481,12 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
   const body = skilled.body;
   forcedGroup = skilled.forcedGroup;
 
+  const mgr = getServerManagerConfig();
+  const epoch = getCacheEpoch();
   const sessionKey = computeSessionKey(request, body, forcedGroup);
-  const canCache = body.temperature === 0 && !body.stream && (!body.tools || !body.tools.length) && !body.no_cache;
+  const canCache = mgr.edgeCacheEnabled !== false && body.temperature === 0 && !body.stream && (!body.tools || !body.tools.length) && !body.no_cache;
   const cacheKeyUrl = canCache
-    ? `https://ai-gateway.internal/resp-cache/v2/${fnv1a(JSON.stringify({ g: forcedGroup || body.model || 'auto', model: body.model || '', rf: body.response_format || null, m: body.messages, max: body.max_tokens || 0 }))}`
+    ? `https://ai-gateway.internal/resp-cache/v2/e${epoch}/${fnv1a(JSON.stringify({ g: forcedGroup || body.model || 'auto', model: body.model || '', rf: body.response_format || null, m: body.messages, max: body.max_tokens || 0 }))}`
     : null;
 
   // PHASE 5 (Option B): Exact cache check
@@ -485,9 +503,10 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
   }
 
   // PHASE 5 (Option B): Semantic cache check (temperature <= 0.3, no tools, no stream)
-  const semCacheKey = (!body.stream && (!body.tools || !body.tools.length) && !body.no_cache)
+  const rawSemKey = (mgr.semanticCacheEnabled !== false && !body.stream && (!body.tools || !body.tools.length) && !body.no_cache)
     ? computeSemanticCacheKey(body, forcedGroup)
     : null;
+  const semCacheKey = rawSemKey ? `e${epoch}:${rawSemKey}` : null;
   if (semCacheKey) {
     const semCached = await readSemanticCache(semCacheKey);
     if (semCached) {
@@ -951,6 +970,7 @@ export default {
     await hydrateAlertsFromKV(env);
     await hydrateQuotaFromKV(env);
     await hydrateSkillsAndMcpsFromKV(env);
+    await hydratePipelinesFromKV(env);
     if (shouldAutoSyncCatalog() && ctx?.waitUntil) {
       ctx.waitUntil(syncDynamicCatalog(env, ctx));
     }
@@ -990,11 +1010,14 @@ export default {
           visionOcr: '/v1/vision/ocr',
           mcp: '/mcp',
           agentRun: '/v1/agent/run',
+          pipelines: '/v1/pipelines',
+          responses: '/v1/responses',
           skills: '/v1/skills',
           models: '/v1/models',
           groups: '/v1/groups',
           status: '/v1/status',
           sync: '/v1/sync',
+          adminManager: '/v1/admin/manager',
           adminKeys: '/v1/admin/keys',
           adminTokens: '/v1/admin/tokens',
           adminAlerts: '/v1/admin/alerts',
@@ -1027,6 +1050,30 @@ export default {
     if (anomalies.length > 0) {
       for (const a of anomalies) {
         recordSecurityAudit({ ip: clientIP, action: 'anomaly_detected', endpoint: path, details: a, severity: a.severity });
+      }
+    }
+
+    const mgrCfg = getServerManagerConfig();
+    const isAdminOrMeta = path.startsWith('/v1/admin') || path === '/v1/status' || path === '/v1/groups' || path === '/v1/models' || path.startsWith('/v1/models/') || path === '/v1/sync';
+    if (!isAdminOrMeta) {
+      if (mgrCfg.maintenanceMode && request.headers.get('x-gateway-bypass-maintenance') !== 'true') {
+        return jsonResponse({
+          error: {
+            message: mgrCfg.maintenanceMessage || 'Gateway is in maintenance mode.',
+            type: 'service_unavailable',
+            code: 'maintenance_mode'
+          }
+        }, 503);
+      }
+      const gRpm = checkGlobalRpmLimit();
+      if (!gRpm.allowed) {
+        return jsonResponse({
+          error: {
+            message: `Global server RPM limit (${gRpm.limit}/min) exceeded`,
+            type: 'rate_limit_error',
+            code: 'global_rpm_exceeded'
+          }
+        }, 429);
       }
     }
 
@@ -1250,6 +1297,48 @@ export default {
         const persona = await savePersonaConfig(env, body);
         return jsonResponse({ ok: true, persona });
       }
+      if (request.method === 'GET' && path === '/v1/admin/manager') {
+        return jsonResponse({
+          ok: true,
+          manager: getServerManagerConfig(),
+          persona: getPersonaConfig(),
+          quota: getQuotaSnapshot()?.config || {},
+          pipelinesCount: listPipelines().length,
+          recentPipelineRuns: listPipelineRuns(10)
+        });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/manager') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const manager = await updateServerManagerConfig(env, body || {});
+        if (body?.persona && typeof body.persona === 'object') await savePersonaConfig(env, body.persona);
+        if (body?.quota && typeof body.quota === 'object') await saveQuotaConfig(env, body.quota);
+        return jsonResponse({
+          ok: true,
+          manager,
+          persona: getPersonaConfig(),
+          quota: getQuotaSnapshot()?.config || {}
+        });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/manager/action') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const act = String(body?.action || '').trim().toLowerCase();
+        if (act === 'force_sync') {
+          const synced = await syncDynamicCatalog(env);
+          return jsonResponse({ ok: true, action: act, synced });
+        }
+        try {
+          const out = await runServerManagerAction(env, act, body?.params || {});
+          return jsonResponse(out);
+        } catch (err) {
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      if (request.method === 'GET' && path === '/v1/admin/pipelines/runs') {
+        const limit = Number(url.searchParams.get('limit')) || 20;
+        return jsonResponse({ ok: true, runs: listPipelineRuns(limit) });
+      }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.
       if (request.method === 'GET' && path === '/v1/admin/backup') {
@@ -1378,7 +1467,74 @@ export default {
       return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
     }
 
+    // Smart Pipeline Management System
+    if (path === '/v1/pipelines' || path.startsWith('/v1/pipelines/')) {
+      if (!isEndpointEnabled('pipelines')) {
+        return jsonResponse({ error: { message: 'Pipelines endpoint is disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
+      }
+      if (request.method === 'GET' && path === '/v1/pipelines') {
+        return jsonResponse({ ok: true, pipelines: listPipelines(), runs: listPipelineRuns(10) });
+      }
+      if (request.method === 'POST' && path === '/v1/pipelines') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        try {
+          const pipeline = await savePipeline(env, body || {});
+          return jsonResponse({ ok: true, pipeline });
+        } catch (err) {
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      if (request.method === 'POST' && path === '/v1/pipelines/run') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const target = body?.pipeline || body?.pipelineId;
+        if (!target) return jsonResponse({ error: { message: 'pipeline or pipelineId is required' } }, 400);
+        const res = await runSmartPipeline({
+          env,
+          ctx,
+          pipelineOrId: target,
+          input: body.input ?? body.prompt ?? '',
+          vars: body.vars || {},
+          sessionKey: computeSessionKey(request, body, 'pipeline')
+        });
+        recordTelemetry(env, ctx, { group: 'pipeline', ok: res.ok, latencyMs: res.durationMs || 0 });
+        return jsonResponse(res, res.ok ? 200 : (res.status || 503));
+      }
+      const pipeRunMatch = path.match(/^\/v1\/pipelines\/([a-zA-Z0-9_-]+)\/run$/);
+      if (request.method === 'POST' && pipeRunMatch) {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const res = await runSmartPipeline({
+          env,
+          ctx,
+          pipelineOrId: pipeRunMatch[1],
+          input: body?.input ?? body?.prompt ?? '',
+          vars: body?.vars || {},
+          sessionKey: computeSessionKey(request, body, `pipe:${pipeRunMatch[1]}`)
+        });
+        recordTelemetry(env, ctx, { group: 'pipeline', ok: res.ok, latencyMs: res.durationMs || 0 });
+        return jsonResponse(res, res.ok ? 200 : (res.status || 503));
+      }
+      const pipeIdMatch = path.match(/^\/v1\/pipelines\/([a-zA-Z0-9_-]+)$/);
+      if (pipeIdMatch) {
+        if (request.method === 'GET') {
+          const p = getPipeline(pipeIdMatch[1]);
+          return p ? jsonResponse({ ok: true, pipeline: p }) : jsonResponse({ error: { message: 'Pipeline not found' } }, 404);
+        }
+        if (request.method === 'DELETE') {
+          if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+          const deleted = await deletePipeline(env, pipeIdMatch[1]);
+          return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
+        }
+      }
+    }
+
     if (request.method === 'POST' && path === '/v1/agent/run') {
+      if (!isEndpointEnabled('agent')) {
+        return jsonResponse({ error: { message: 'Agent endpoint is disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
+      }
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
       const messages = Array.isArray(body?.messages)
@@ -1427,6 +1583,9 @@ export default {
     const groupMatch = path.match(/^\/v1\/group\/([a-z]+)\/(chat\/completions|messages)$/);
     if (request.method === 'POST' && groupMatch) {
       const [, groupName, endpoint] = groupMatch;
+      if (!isEndpointEnabled(endpoint === 'chat/completions' ? 'chat' : 'anthropic')) {
+        return jsonResponse({ error: { message: `Endpoint disabled by Server Manager`, code: 'endpoint_disabled' } }, 503);
+      }
       if (!GROUPS[groupName] && groupName !== 'auto') {
         return jsonResponse({ error: { message: `Unknown group: ${groupName}` } }, 404);
       }
@@ -1438,22 +1597,27 @@ export default {
     }
 
     if (request.method === 'POST' && (path === '/v1/chat/completions' || path === '/chat/completions')) {
+      if (!isEndpointEnabled('chat')) return jsonResponse({ error: { message: 'Chat endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleChat(request, env, ctx, null);
     }
 
     if (request.method === 'POST' && (path === '/v1/messages' || path === '/messages')) {
+      if (!isEndpointEnabled('anthropic')) return jsonResponse({ error: { message: 'Anthropic endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleAnthropicMessages(request, env, ctx, null);
     }
 
     if (request.method === 'POST' && (path === '/v1/messages/count_tokens' || path === '/messages/count_tokens')) {
+      if (!isEndpointEnabled('anthropic')) return jsonResponse({ error: { message: 'Anthropic endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleAnthropicCountTokens(request);
     }
 
     if (request.method === 'POST' && (path === '/v1/responses' || path === '/responses')) {
+      if (!isEndpointEnabled('responses')) return jsonResponse({ error: { message: 'Responses endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleResponses(request, env, ctx);
     }
 
     if (request.method === 'POST' && (path === '/v1/images/generations' || path === '/v1/pics')) {
+      if (!isEndpointEnabled('pics')) return jsonResponse({ error: { message: 'Image generation disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       if (authCtx.allowedGroups && !authCtx.allowedGroups.includes('pics')) {
         return jsonResponse({ error: { message: 'Token not allowed for pics' } }, 403);
       }
@@ -1461,6 +1625,7 @@ export default {
     }
 
     if (request.method === 'POST' && (path === '/v1/videos/generations' || path === '/v1/videos')) {
+      if (!isEndpointEnabled('videos')) return jsonResponse({ error: { message: 'Video generation disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       if (authCtx.allowedGroups && !authCtx.allowedGroups.includes('video')) {
         return jsonResponse({ error: { message: 'Token not allowed for video' } }, 403);
       }
@@ -1468,26 +1633,32 @@ export default {
     }
 
     if (request.method === 'POST' && path === '/v1/embeddings') {
+      if (!isEndpointEnabled('embeddings')) return jsonResponse({ error: { message: 'Embeddings disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleEmbeddings(request, env, ctx);
     }
 
     if (request.method === 'POST' && path === '/v1/audio/transcriptions') {
+      if (!isEndpointEnabled('audio')) return jsonResponse({ error: { message: 'Audio endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleAudioTranscriptions(request, env, ctx);
     }
 
     if (request.method === 'POST' && path === '/v1/audio/speech') {
+      if (!isEndpointEnabled('audio')) return jsonResponse({ error: { message: 'Audio endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleTTS(request, env, ctx);
     }
 
     if (request.method === 'POST' && path === '/v1/structured') {
+      if (!isEndpointEnabled('structured')) return jsonResponse({ error: { message: 'Structured JSON disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleStructured(request, env, ctx);
     }
 
     if (request.method === 'POST' && path === '/v1/vision/ocr') {
+      if (!isEndpointEnabled('vision')) return jsonResponse({ error: { message: 'Vision OCR disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       return handleVisionOCR(request, env, ctx);
     }
 
     if (request.method === 'POST' && path === '/mcp') {
+      if (!isEndpointEnabled('mcp')) return jsonResponse({ error: { message: 'MCP endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
       const mcpRoute = opts => (opts.payload?.race ? routeParallelRace(opts) : routeChatCompletion(opts));
       const mcpOut = await handleMCPRequest(request, env, ctx, authCtx, mcpRoute);
       if (mcpOut?.notification) {

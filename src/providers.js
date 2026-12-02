@@ -558,6 +558,7 @@ export function sanitizeOpenAIPayload(payload, model, providerMeta, toolCtx = nu
     if (payload.reasoning_effort !== undefined) {
       out.reasoning_effort = payload.reasoning_effort;
     } else if (
+      payload._autoReasoningLow !== false &&
       ctxTools.tools.length > 0 &&
       providerMeta.supportsReasoningEffort &&
       /(gpt-oss|qwen3|deepseek)/i.test(model)

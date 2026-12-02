@@ -3,9 +3,9 @@ import {
   routeEmbeddings
 } from './router.js';
 import { executeStructuredJson } from './structured.js';
-import { getStatusSnapshot } from './state.js';
+import { getStatusSnapshot, getServerManagerConfig, updateServerManagerConfig, runServerManagerAction } from './state.js';
 import { listSkills, getSkill, listRemoteMcps } from './skills.js';
-import { runGatewayAgentLoop } from './agent.js';
+import { runGatewayAgentLoop, listPipelines, runSmartPipeline } from './agent.js';
 
 const MCP_TOOLS = [
   {
@@ -94,6 +94,32 @@ const MCP_TOOLS = [
     name: 'gateway_status',
     description: 'Check live provider health, telemetry, Workers AI / KV bindings, quota usage, and auto-updated free model counts.',
     inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'gateway_manage_server',
+    description: 'Whole-server manager: inspect or update global server policy (maintenanceMode, routingMode, disabledProviders, providerPriority, enabledEndpoints, edgeCacheEnabled, globalRpmLimit) or trigger server actions (clear_cooldowns, clear_dead_models, clear_sticky_sessions, flush_cache, reset_telemetry).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['get', 'update', 'action'], default: 'get' },
+        config: { type: 'object', description: 'Manager settings patch when mode=update' },
+        action: { type: 'string', description: 'Action name when mode=action' },
+        params: { type: 'object', description: 'Optional action parameters' }
+      }
+    }
+  },
+  {
+    name: 'gateway_run_pipeline',
+    description: 'List or execute a multi-stage Smart Pipeline (e.g. code-audit-fix, deep-intent-research, spec-to-build, smart-content-polish) persisted in Cloudflare KV.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pipelineId: { type: 'string', description: 'Pipeline ID (leave blank or set list=true to list available pipelines)' },
+        input: { type: 'string', description: 'Input prompt or payload for stage 1' },
+        vars: { type: 'object', description: 'Optional template variables' },
+        list: { type: 'boolean', description: 'Set true to list all pipelines' }
+      }
+    }
   }
 ];
 
@@ -309,6 +335,54 @@ export async function handleMCPRequest(request, env, ctx, authCtx, routeChatFn) 
       if (!res.ok) return rpcError(id, -32000, res.error || 'Structured JSON error');
       return rpcResult(id, {
         content: [{ type: 'text', text: JSON.stringify(res.parsed, null, 2) }]
+      });
+    }
+
+    if (toolName === 'gateway_manage_server') {
+      const mode = String(args.mode || 'get').toLowerCase();
+      if (mode === 'get') {
+        return rpcResult(id, {
+          content: [{ type: 'text', text: JSON.stringify(getServerManagerConfig(), null, 2) }]
+        });
+      }
+      if (!authCtx?.isAdmin) {
+        return rpcError(id, -32003, 'Admin master token required to mutate server manager state');
+      }
+      if (mode === 'update') {
+        const updated = await updateServerManagerConfig(env, args.config || {});
+        return rpcResult(id, {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, manager: updated }, null, 2) }]
+        });
+      }
+      if (mode === 'action') {
+        try {
+          const out = await runServerManagerAction(env, args.action, args.params || {});
+          return rpcResult(id, {
+            content: [{ type: 'text', text: JSON.stringify(out, null, 2) }]
+          });
+        } catch (err) {
+          return rpcError(id, -32602, err.message);
+        }
+      }
+      return rpcError(id, -32602, `Unknown manager mode: ${mode}`);
+    }
+
+    if (toolName === 'gateway_run_pipeline') {
+      if (args.list || !args.pipelineId) {
+        return rpcResult(id, {
+          content: [{ type: 'text', text: JSON.stringify({ pipelines: listPipelines() }, null, 2) }]
+        });
+      }
+      const res = await runSmartPipeline({
+        env,
+        ctx,
+        pipelineOrId: String(args.pipelineId),
+        input: String(args.input || ''),
+        vars: args.vars || {}
+      });
+      if (!res.ok) return rpcError(id, -32000, res.error || 'Pipeline execution failed');
+      return rpcResult(id, {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
       });
     }
 

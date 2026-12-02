@@ -983,6 +983,103 @@ async function run() {
     console.log(`✓ Intent & Analysis Skills [intent-analyst + deep-analysis + multi-system sanitization]`);
   }
 
+  // 38. Whole-Server Manager Control Plane (/v1/admin/manager + maintenance/endpoint switches + actions + MCP)
+  {
+    const getMgr = await api('/v1/admin/manager');
+    assert.equal(getMgr.status, 200);
+    const mgrInit = await getMgr.json();
+    assert.ok(mgrInit.manager?.enabledEndpoints?.chat === true);
+
+    try {
+      // Enable maintenance mode -> non-admin inference returns 503 maintenance_mode
+      const mOn = await api('/v1/admin/manager', { body: { maintenanceMode: true } });
+      assert.equal(mOn.status, 200);
+      const blocked = await api('/v1/chat/completions', {
+        body: { model: 'auto', messages: [{ role: 'user', content: 'ping' }], max_tokens: 16 }
+      });
+      assert.equal(blocked.status, 503);
+      const blockedJ = await blocked.json();
+      assert.equal(blockedJ.error?.code, 'maintenance_mode');
+
+      // Disable maintenance mode & disable only /v1/responses
+      await api('/v1/admin/manager', { body: { maintenanceMode: false, enabledEndpoints: { responses: false } } });
+      const epBlocked = await api('/v1/responses', { body: { model: 'auto', input: 'hi' } });
+      assert.equal(epBlocked.status, 503);
+      const epBlockedJ = await epBlocked.json();
+      assert.equal(epBlockedJ.error?.code, 'endpoint_disabled');
+    } finally {
+      // Always restore defaults cleanly even if an assertion failed
+      await api('/v1/admin/manager', { body: { maintenanceMode: false, enabledEndpoints: { responses: true } } });
+    }
+
+    const actFlush = await api('/v1/admin/manager/action', { body: { action: 'flush_cache' } });
+    assert.equal(actFlush.status, 200);
+    const actCool = await api('/v1/admin/manager/action', { body: { action: 'clear_cooldowns' } });
+    assert.equal(actCool.status, 200);
+
+    const mcpToolsR = await api('/mcp', { body: { jsonrpc: '2.0', id: 99, method: 'tools/list' } });
+    assert.equal(mcpToolsR.status, 200);
+    const mcpToolsJ = await mcpToolsR.json();
+    const mcpNames = (mcpToolsJ.result?.tools || []).map(t => t.name);
+    assert.ok(mcpNames.includes('gateway_manage_server') && mcpNames.includes('gateway_run_pipeline'));
+    console.log(`✓ Whole-Server Manager [maintenance/endpoint gates, actions, MCP=${mcpNames.length} tools]`);
+  }
+
+  // 39. Smart Pipeline Management System (CRUD + Parallel Branches + JSON Stage + Run History)
+  {
+    const listR = await api('/v1/pipelines');
+    assert.equal(listR.status, 200);
+    const listJ = await listR.json();
+    assert.ok((listJ.pipelines || []).length >= 4, `Expected >=4 built-in pipelines`);
+
+    const pipeId = 'ci-smart-pipe';
+    const createR = await api('/v1/pipelines', {
+      body: {
+        id: pipeId,
+        name: 'CI Parallel + JSON Pipeline',
+        description: 'Temporary CI pipeline',
+        steps: [
+          {
+            id: 'fanout',
+            type: 'parallel',
+            branches: [
+              { id: 'pros', group: 'text', maxTokens: 120, promptTemplate: 'Give 1 pro of: {{input}}' },
+              { id: 'cons', group: 'text', maxTokens: 120, promptTemplate: 'Give 1 con of: {{input}}' }
+            ]
+          },
+          {
+            id: 'summary',
+            type: 'json',
+            group: 'agent',
+            schema: { type: 'object', required: ['topic', 'verdict'], properties: { topic: { type: 'string' }, verdict: { type: 'string' } } },
+            promptTemplate: 'Return JSON {topic, verdict} summarizing:\nTopic: {{input}}\nPoints:\n{{prev}}'
+          }
+        ]
+      }
+    });
+    assert.equal(createR.status, 200);
+
+    try {
+      const runR = await api(`/v1/pipelines/${pipeId}/run`, {
+        body: { input: 'Cloudflare Workers Edge Compute' }
+      });
+      assert.equal(runR.status, 200);
+      const runJ = await runR.json();
+      assert.equal(runJ.ok, true);
+      assert.equal(runJ.stepsExecuted, 2);
+      const parsedOut = JSON.parse(runJ.output);
+      assert.ok(parsedOut.topic && parsedOut.verdict);
+
+      const runsR = await api('/v1/admin/pipelines/runs');
+      assert.equal(runsR.status, 200);
+      const runsJ = await runsR.json();
+      assert.ok((runsJ.runs || []).some(r => r.pipelineId === pipeId));
+      console.log(`✓ Smart Pipeline System [built-ins=${listJ.pipelines.length}, ci-pipe 2-stage parallel+json in ${runJ.durationMs}ms]`);
+    } finally {
+      await api(`/v1/pipelines/${pipeId}`, { method: 'DELETE' });
+    }
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

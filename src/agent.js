@@ -10,6 +10,7 @@ import {
   callRemoteMcpTool
 } from './skills.js';
 import { getStatusSnapshot } from './state.js';
+import { executeStructuredJson } from './structured.js';
 
 const BUILTIN_AGENT_TOOLS = [
   {
@@ -218,4 +219,459 @@ export async function runGatewayAgentLoop({
     reply: lastResult?.json?.choices?.[0]?.message?.content || '',
     json: lastResult?.json
   };
+}
+
+/**
+ * Smart Pipeline Management System (KV-persisted workflows with sequential, parallel, JSON & agent stages).
+ */
+export const DEFAULT_PIPELINES = {
+  'code-audit-fix': {
+    id: 'code-audit-fix',
+    name: 'Code Audit -> Security -> Verified Fix',
+    builtin: true,
+    description: '3-stage engineering pipeline: bug/logic review, security vulnerability scan, and minimal drop-in patch.',
+    steps: [
+      {
+        id: 'review',
+        type: 'llm',
+        group: 'coding',
+        skill: 'code-review',
+        maxTokens: 1200,
+        promptTemplate: 'Perform a rigorous bug, edge-case, and logic review on this input:\n\n{{input}}'
+      },
+      {
+        id: 'security',
+        type: 'llm',
+        group: 'agent',
+        skill: 'security-audit',
+        maxTokens: 1000,
+        promptTemplate: 'Original code/context:\n{{input}}\n\nReview findings:\n{{steps.review}}\n\nIdentify any injection, auth, secret-exposure, or resource-exhaustion vulnerabilities concisely.'
+      },
+      {
+        id: 'patch',
+        type: 'llm',
+        group: 'coding',
+        skill: 'bug-hunt',
+        maxTokens: 2048,
+        promptTemplate: 'Original input:\n{{input}}\n\nReview:\n{{steps.review}}\n\nSecurity findings:\n{{steps.security}}\n\nProvide a concise, verified drop-in fix and verification steps.'
+      }
+    ]
+  },
+  'deep-intent-research': {
+    id: 'deep-intent-research',
+    name: 'Intent Decode -> Parallel Deep Analysis -> Action Plan',
+    builtin: true,
+    description: 'Decodes true user intent, fans out parallel root-cause & architecture checks, and synthesizes the smartest action plan.',
+    steps: [
+      {
+        id: 'intent',
+        type: 'llm',
+        group: 'agent',
+        skill: 'intent-analyst',
+        maxTokens: 800,
+        promptTemplate: 'Decode the true underlying objective, hidden constraints, and key questions in this request:\n\n{{input}}'
+      },
+      {
+        id: 'parallel_probe',
+        type: 'parallel',
+        branches: [
+          {
+            id: 'risks',
+            group: 'agent',
+            skill: 'deep-analysis',
+            maxTokens: 900,
+            promptTemplate: 'User request:\n{{input}}\nDecoded intent:\n{{steps.intent}}\n\nEnumerate top failure scenarios, edge cases, and preventive precautions.'
+          },
+          {
+            id: 'architecture',
+            group: 'agent',
+            skill: 'architecture-plan',
+            maxTokens: 900,
+            promptTemplate: 'User request:\n{{input}}\nDecoded intent:\n{{steps.intent}}\n\nOutline the cleanest practical solution architecture and concrete implementation steps.'
+          }
+        ]
+      },
+      {
+        id: 'synthesis',
+        type: 'llm',
+        group: 'assistant',
+        maxTokens: 1600,
+        promptTemplate: 'Synthesize these analyses into one crisp, decisive executive action plan for the user.\n\nOriginal request:\n{{input}}\n\nIntent:\n{{steps.intent}}\n\nParallel Analysis:\n{{prev}}'
+      }
+    ]
+  },
+  'spec-to-build': {
+    id: 'spec-to-build',
+    name: 'Spec -> Code Build -> Unit Tests',
+    builtin: true,
+    description: 'Turns a feature idea into architecture spec, clean implementation, and deterministic test cases.',
+    steps: [
+      {
+        id: 'spec',
+        type: 'llm',
+        group: 'agent',
+        skill: 'architecture-plan',
+        maxTokens: 1000,
+        promptTemplate: 'Turn this feature request into a concise technical spec with edge cases:\n\n{{input}}'
+      },
+      {
+        id: 'code',
+        type: 'llm',
+        group: 'coding',
+        maxTokens: 2048,
+        promptTemplate: 'Implement clean, modular code matching this spec:\n\n{{steps.spec}}\n\nOriginal request:\n{{input}}'
+      },
+      {
+        id: 'tests',
+        type: 'llm',
+        group: 'coding',
+        skill: 'write-tests',
+        maxTokens: 1400,
+        promptTemplate: 'Write concise unit/edge-case tests for this implementation:\n\n{{steps.code}}'
+      }
+    ]
+  },
+  'smart-content-polish': {
+    id: 'smart-content-polish',
+    name: 'Draft -> Critique -> Final Polish',
+    builtin: true,
+    description: 'Drafts content, runs an editorial accuracy pass, and delivers a sharp final version.',
+    steps: [
+      {
+        id: 'draft',
+        type: 'llm',
+        group: 'assistant',
+        maxTokens: 1500,
+        promptTemplate: 'Create a strong initial draft for:\n\n{{input}}'
+      },
+      {
+        id: 'critique',
+        type: 'llm',
+        group: 'text',
+        skill: 'technical-writer',
+        maxTokens: 800,
+        promptTemplate: 'Critique clarity, structure, accuracy gaps, and filler in this draft (bullet list):\n\n{{steps.draft}}'
+      },
+      {
+        id: 'polish',
+        type: 'llm',
+        group: 'text',
+        maxTokens: 1500,
+        promptTemplate: 'Rewrite and polish the draft applying every critique point cleanly:\n\nDraft:\n{{steps.draft}}\n\nCritique:\n{{steps.critique}}'
+      }
+    ]
+  }
+};
+
+let customPipelines = {};
+const pipelineRuns = []; // ring buffer (max 25 runs)
+let pipelinesLoadedAt = 0;
+
+export async function hydratePipelinesFromKV(env) {
+  if (!env?.GATEWAY_KV) return;
+  if (Date.now() - pipelinesLoadedAt < 60_000) return;
+  try {
+    const data = await env.GATEWAY_KV.get('pipelines:v1', 'json');
+    if (data && typeof data === 'object') customPipelines = data;
+    pipelinesLoadedAt = Date.now();
+  } catch {}
+}
+
+export function listPipelines() {
+  const merged = { ...DEFAULT_PIPELINES, ...customPipelines };
+  return Object.values(merged).map(p => ({
+    id: p.id,
+    name: p.name,
+    builtin: Boolean(p.builtin && !customPipelines[p.id]),
+    description: p.description || '',
+    stepsCount: Array.isArray(p.steps) ? p.steps.length : 0,
+    steps: p.steps,
+    updatedAt: p.updatedAt || null
+  }));
+}
+
+export function getPipeline(id) {
+  if (!id) return null;
+  return customPipelines[id] || DEFAULT_PIPELINES[id] || null;
+}
+
+export async function savePipeline(env, input) {
+  const id = String(input?.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  if (!id) throw new Error('Valid pipeline id is required');
+  if (!Array.isArray(input?.steps) || input.steps.length === 0 || input.steps.length > 10) {
+    throw new Error('steps array (1-10 stages) is required');
+  }
+  const cleanSteps = input.steps.map((st, idx) => ({
+    id: String(st.id || `step_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_'),
+    type: ['llm', 'agent', 'json', 'parallel', 'router'].includes(st.type) ? st.type : 'llm',
+    group: st.group || 'auto',
+    ...(st.model ? { model: String(st.model) } : {}),
+    ...(st.skill ? { skill: String(st.skill) } : {}),
+    ...(st.system ? { system: String(st.system).slice(0, 4000) } : {}),
+    ...(st.promptTemplate ? { promptTemplate: String(st.promptTemplate).slice(0, 8000) } : {}),
+    ...(Array.isArray(st.branches) ? { branches: st.branches.slice(0, 4) } : {}),
+    ...(st.schema ? { schema: st.schema } : {}),
+    ...(st.when ? { when: String(st.when) } : {}),
+    ...(st.onError ? { onError: String(st.onError) } : {}),
+    ...(st.maxTokens ? { maxTokens: Math.min(8192, Math.max(64, Number(st.maxTokens))) } : {})
+  }));
+  const pipeline = {
+    id,
+    name: String(input.name || id).slice(0, 100),
+    builtin: false,
+    description: String(input.description || '').slice(0, 300),
+    steps: cleanSteps,
+    updatedAt: new Date().toISOString()
+  };
+  customPipelines[id] = pipeline;
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('pipelines:v1', JSON.stringify(customPipelines));
+    pipelinesLoadedAt = Date.now();
+  }
+  return pipeline;
+}
+
+export async function deletePipeline(env, id) {
+  if (!customPipelines[id]) return false;
+  delete customPipelines[id];
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('pipelines:v1', JSON.stringify(customPipelines));
+    pipelinesLoadedAt = Date.now();
+  }
+  return true;
+}
+
+export function listPipelineRuns(limit = 20) {
+  return pipelineRuns.slice(0, Math.min(25, Math.max(1, Number(limit) || 20)));
+}
+
+function interpolatePipelineTemplate(template, { input, prev, steps, vars }) {
+  const base = String(template || '{{prev}}');
+  return base
+    .replace(/\{\{\s*input\s*\}\}/g, String(input ?? ''))
+    .replace(/\{\{\s*prev\s*\}\}/g, String(prev ?? ''))
+    .replace(/\{\{\s*steps\.([a-zA-Z0-9_-]+)\s*\}\}/g, (_, sid) => String(steps?.[sid] ?? ''))
+    .replace(/\{\{\s*vars\.([a-zA-Z0-9_-]+)\s*\}\}/g, (_, vk) => String(vars?.[vk] ?? ''));
+}
+
+function evaluatePipelineCondition(when, { prev, vars }) {
+  if (!when || when === 'always') return true;
+  if (when.startsWith('if_contains:')) {
+    const needle = when.slice('if_contains:'.length).toLowerCase();
+    return String(prev || '').toLowerCase().includes(needle);
+  }
+  if (when.startsWith('if_not_contains:')) {
+    const needle = when.slice('if_not_contains:'.length).toLowerCase();
+    return !String(prev || '').toLowerCase().includes(needle);
+  }
+  if (when.startsWith('if_var:')) {
+    const [k, v] = when.slice('if_var:'.length).split('=');
+    return String(vars?.[k] ?? '') === String(v ?? '');
+  }
+  return true;
+}
+
+async function executeSinglePipelineStep({ env, ctx, step, prompt, vars, sessionKey }) {
+  const stepSkill = step.skill ? getSkill(step.skill) : null;
+  const targetModel = step.model || step.group || stepSkill?.group || 'auto';
+  const forcedGroup = step.model ? null : (step.group || stepSkill?.group || 'auto');
+  const maxTokens = step.maxTokens || 1500;
+
+  if (step.type === 'agent') {
+    const res = await runGatewayAgentLoop({
+      env,
+      ctx,
+      messages: [{ role: 'user', content: prompt }],
+      group: forcedGroup === 'auto' ? 'agent' : forcedGroup,
+      skillId: step.skill || null,
+      maxSteps: 4,
+      sessionKey
+    });
+    if (!res.ok) return { ok: false, error: res.error, status: res.status };
+    return {
+      ok: true,
+      output: res.reply || '',
+      provider: res.provider,
+      model: res.model,
+      usage: res.json?.usage || null
+    };
+  }
+
+  if (step.type === 'json') {
+    const res = await executeStructuredJson({
+      env,
+      ctx,
+      payload: {
+        model: targetModel,
+        messages: [
+          ...(stepSkill ? [{ role: 'system', content: stepSkill.systemPrompt }] : []),
+          ...(step.system ? [{ role: 'system', content: step.system }] : []),
+          { role: 'user', content: prompt }
+        ],
+        max_tokens: maxTokens,
+        temperature: 0
+      },
+      forcedGroup: forcedGroup === 'auto' ? 'agent' : forcedGroup,
+      schema: step.schema || null
+    });
+    if (!res.ok) return { ok: false, error: res.error, status: res.status };
+    return {
+      ok: true,
+      output: JSON.stringify(res.parsed, null, 2),
+      parsed: res.parsed,
+      provider: res.provider,
+      model: res.model,
+      usage: res.json?.usage || null
+    };
+  }
+
+  // 'llm' or 'router'
+  const sysMsgs = [];
+  if (stepSkill?.systemPrompt) sysMsgs.push({ role: 'system', content: `[Active Skill: ${stepSkill.name}]\n${stepSkill.systemPrompt}` });
+  if (step.system) sysMsgs.push({ role: 'system', content: step.system });
+
+  const res = await routeChatCompletion({
+    env,
+    ctx,
+    payload: {
+      model: targetModel,
+      messages: [...sysMsgs, { role: 'user', content: prompt }],
+      max_tokens: maxTokens,
+      temperature: step.temperature ?? 0.3,
+      stream: false
+    },
+    forcedGroup,
+    sessionKey
+  });
+  if (!res.ok) return { ok: false, error: res.error, status: res.status };
+  const txt = res.json?.choices?.[0]?.message?.content || '';
+  if (step.type === 'router') {
+    vars.__branch = txt.trim().split(/\s+/)[0].toLowerCase();
+  }
+  return {
+    ok: true,
+    output: txt,
+    provider: res.provider,
+    model: res.model,
+    usage: res.json?.usage || null
+  };
+}
+
+export async function runSmartPipeline({ env, ctx, pipelineOrId, input, vars = {}, sessionKey = null }) {
+  const def = typeof pipelineOrId === 'string' ? getPipeline(pipelineOrId) : pipelineOrId;
+  if (!def || !Array.isArray(def.steps) || !def.steps.length) {
+    return { ok: false, status: 404, error: `Pipeline not found: ${String(pipelineOrId)}` };
+  }
+
+  const runId = `pipe_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const startedAt = Date.now();
+  const stepOutputs = {};
+  const stepTrace = [];
+  const runtimeVars = { ...(vars && typeof vars === 'object' ? vars : {}) };
+  let prev = String(input ?? '');
+
+  for (const step of def.steps) {
+    if (!evaluatePipelineCondition(step.when, { prev, vars: runtimeVars })) {
+      stepTrace.push({ id: step.id, type: step.type, skipped: true, reason: `condition:${step.when}` });
+      continue;
+    }
+
+    const stepStart = Date.now();
+    if (step.type === 'parallel' && Array.isArray(step.branches) && step.branches.length) {
+      const branchResults = await Promise.all(step.branches.slice(0, 4).map(async (br, bIdx) => {
+        const brId = br.id || `branch_${bIdx + 1}`;
+        const brPrompt = interpolatePipelineTemplate(br.promptTemplate, { input, prev, steps: stepOutputs, vars: runtimeVars });
+        const brRes = await executeSinglePipelineStep({ env, ctx, step: { type: 'llm', ...br }, prompt: brPrompt, vars: runtimeVars, sessionKey });
+        return { brId, brRes };
+      }));
+      const mergedSections = [];
+      const branchSummary = [];
+      for (const { brId, brRes } of branchResults) {
+        if (brRes.ok) {
+          stepOutputs[`${step.id}_${brId}`] = brRes.output;
+          mergedSections.push(`### [${brId}]\n${brRes.output}`);
+          branchSummary.push({ id: brId, ok: true, provider: brRes.provider, model: brRes.model });
+        } else {
+          mergedSections.push(`### [${brId}]\n[Branch failed: ${brRes.error}]`);
+          branchSummary.push({ id: brId, ok: false, error: brRes.error });
+        }
+      }
+      prev = mergedSections.join('\n\n');
+      stepOutputs[step.id] = prev;
+      stepTrace.push({
+        id: step.id,
+        type: 'parallel',
+        ok: branchSummary.some(b => b.ok),
+        durationMs: Date.now() - stepStart,
+        branches: branchSummary
+      });
+      continue;
+    }
+
+    const prompt = interpolatePipelineTemplate(step.promptTemplate, { input, prev, steps: stepOutputs, vars: runtimeVars });
+    let stepRes = await executeSinglePipelineStep({ env, ctx, step, prompt, vars: runtimeVars, sessionKey });
+    if (!stepRes.ok && Number(step.retries || 0) > 0) {
+      stepRes = await executeSinglePipelineStep({ env, ctx, step, prompt, vars: runtimeVars, sessionKey });
+    }
+
+    if (!stepRes.ok) {
+      stepTrace.push({
+        id: step.id,
+        type: step.type,
+        ok: false,
+        durationMs: Date.now() - stepStart,
+        error: stepRes.error
+      });
+      if (step.onError === 'skip') continue;
+      const failRec = {
+        runId,
+        pipelineId: def.id || 'inline',
+        ok: false,
+        startedAt: new Date(startedAt).toISOString(),
+        durationMs: Date.now() - startedAt,
+        error: `Pipeline step "${step.id}" failed: ${stepRes.error}`,
+        trace: stepTrace
+      };
+      pipelineRuns.unshift(failRec);
+      if (pipelineRuns.length > 25) pipelineRuns.length = 25;
+      return { ...failRec, status: stepRes.status || 503 };
+    }
+
+    prev = stepRes.output;
+    stepOutputs[step.id] = prev;
+    stepTrace.push({
+      id: step.id,
+      type: step.type,
+      ok: true,
+      provider: stepRes.provider,
+      model: stepRes.model,
+      durationMs: Date.now() - stepStart,
+      outputPreview: String(prev).slice(0, 160)
+    });
+  }
+
+  const record = {
+    runId,
+    pipelineId: def.id || 'inline',
+    pipelineName: def.name || def.id || 'inline',
+    ok: true,
+    startedAt: new Date(startedAt).toISOString(),
+    durationMs: Date.now() - startedAt,
+    stepsExecuted: stepTrace.filter(s => !s.skipped).length,
+    trace: stepTrace,
+    output: prev,
+    stepOutputs
+  };
+  pipelineRuns.unshift({
+    runId: record.runId,
+    pipelineId: record.pipelineId,
+    pipelineName: record.pipelineName,
+    ok: true,
+    startedAt: record.startedAt,
+    durationMs: record.durationMs,
+    stepsExecuted: record.stepsExecuted,
+    trace: record.trace
+  });
+  if (pipelineRuns.length > 25) pipelineRuns.length = 25;
+  return record;
 }

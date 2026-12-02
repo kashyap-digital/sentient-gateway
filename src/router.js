@@ -22,7 +22,8 @@ import {
   setSessionPin,
   clearSessionPin,
   recordModelPerf,
-  getModelPerfScore
+  getModelPerfScore,
+  getServerManagerConfig
 } from './state.js';
 import {
   callChatProvider,
@@ -176,13 +177,17 @@ export function classifyAutoTask(payload, intent) {
 }
 
 export function resolveCandidates(requestedModel, forcedGroup = null, intent = null, payloadForAuto = null) {
+  const mgr = getServerManagerConfig();
+  const disabledSet = new Set(mgr.disabledProviders || []);
+  const priorityMap = new Map((mgr.providerPriority || []).map((p, i) => [p, mgr.providerPriority.length - i]));
+
   const raw = String(requestedModel || '').trim();
   let autoDecision = null;
   let groupKey = (forcedGroup && forcedGroup !== 'auto')
     ? forcedGroup
     : (GROUPS[raw] ? raw : (MODEL_ALIASES[raw] || MODEL_ALIASES[raw.toLowerCase()]));
 
-  if (isAutoModeRequest(requestedModel, forcedGroup) || groupKey === 'auto') {
+  if ((mgr.forceAutoMode && !forcedGroup) || isAutoModeRequest(requestedModel, forcedGroup) || groupKey === 'auto') {
     autoDecision = classifyAutoTask(payloadForAuto || { messages: [] }, intent || { estimatedTokens: 0, hasImages: false, hasTools: false });
     groupKey = autoDecision.group;
   }
@@ -221,22 +226,28 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
       }
     }
 
+    const enabledBase = disabledSet.size ? base.filter(c => !disabledSet.has(c.provider)) : base;
+    const activeBase = enabledBase.length ? enabledBase : base;
+
     const filtered = intent
-      ? base.filter(c => candidateMatchesIntent(c, intent))
-      : base.filter(c => !isModelDead(c.provider, c.model));
+      ? activeBase.filter(c => candidateMatchesIntent(c, intent))
+      : activeBase.filter(c => !isModelDead(c.provider, c.model));
 
-    const finalPool = filtered.length ? filtered : base.filter(c => !isModelDead(c.provider, c.model));
+    const finalPool = filtered.length ? filtered : activeBase.filter(c => !isModelDead(c.provider, c.model));
 
-    // Adaptive EWMA sort among candidates that have runtime latency telemetry,
-    // strictly keeping VERIFIED_TOOL_MODELS ahead of fallback candidates on tool requests
+    // Adaptive sort controlled by Server Manager (routingMode, providerPriority, verifiedToolsOnly)
+    const rMode = mgr.routingMode || 'adaptive';
+    const preferVerified = mgr.verifiedToolsOnly !== false && Boolean(intent?.hasTools);
     const scored = finalPool.map((c, idx) => ({
       c,
       idx,
-      score: getModelPerfScore(c.provider, c.model),
-      verified: intent?.hasTools && VERIFIED_TOOL_MODELS.has(`${c.provider}:${c.model}`) ? 1 : 0,
+      prio: priorityMap.get(c.provider) || 0,
+      score: rMode === 'quality' ? null : getModelPerfScore(c.provider, c.model, rMode),
+      verified: preferVerified && VERIFIED_TOOL_MODELS.has(`${c.provider}:${c.model}`) ? 1 : 0,
     }));
     scored.sort((a, b) => {
       if (a.verified !== b.verified) return b.verified - a.verified;
+      if (a.prio !== b.prio) return b.prio - a.prio;
       if (a.score !== null && b.score !== null) return b.score - a.score;
       return a.idx - b.idx;
     });
@@ -297,13 +308,19 @@ export async function routeChatCompletion({
   forcedGroup = null,
   sessionKey = null,
   noRedact = false,
-  timeoutMs = 20000
+  timeoutMs = null
 }) {
-  const loopRes = applyLoopGuard(payload);
-  const scrubRes = noRedact ? { payload: loopRes.payload, redactedCount: 0 } : scrubPayloadSecrets(loopRes.payload);
-  const safePayload = scrubRes.payload;
+  const mgr = getServerManagerConfig();
+  const effectiveDefaultTimeout = Number(timeoutMs || mgr.defaultTimeoutMs || 20000);
+  const loopRes = mgr.loopGuardEnabled === false ? { payload, loopDetected: false } : applyLoopGuard(payload);
+  const scrubRes = (noRedact || mgr.secretRedactionEnabled === false)
+    ? { payload: loopRes.payload, redactedCount: 0 }
+    : scrubPayloadSecrets(loopRes.payload);
+  const safePayload = mgr.autoReasoningLow === false
+    ? { ...scrubRes.payload, _autoReasoningLow: false }
+    : scrubRes.payload;
 
-  const isAuto = isAutoModeRequest(safePayload?.model, forcedGroup);
+  const isAuto = mgr.forceAutoMode && !forcedGroup ? true : isAutoModeRequest(safePayload?.model, forcedGroup);
   const preIntent = analyzeRequestIntent(safePayload, isAuto ? 'auto' : (forcedGroup || safePayload?.model || 'assistant'));
   const autoDecision = isAuto ? classifyAutoTask(safePayload, preIntent) : null;
   const effectiveForcedGroup = autoDecision ? autoDecision.group : (forcedGroup === 'auto' ? null : forcedGroup);
@@ -356,15 +373,15 @@ export async function routeChatCompletion({
     const v = Number(env?.[name]);
     return Number.isFinite(v) && v > 0 ? v : fallback;
   };
-  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', 12000);
+  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', mgr.streamTtfbBaseMs || 12000);
   const streamTtfbPer10k = numEnv('STREAM_TTFB_MS_PER_10K_TOKENS', 1500);
   const streamTtfbMax = numEnv('STREAM_TTFB_MAX_MS', 25000);
   const streamTtfbBudget = Math.min(
-    timeoutMs * 2,
+    effectiveDefaultTimeout * 2,
     Math.min(streamTtfbBase + Math.ceil(estTokens / 10000) * streamTtfbPer10k, streamTtfbMax)
   );
-  const effectiveTimeout = isStreamRequest ? streamTtfbBudget : timeoutMs;
-  const cappedCandidates = orderedCandidates.slice(0, 12);
+  const effectiveTimeout = isStreamRequest ? streamTtfbBudget : effectiveDefaultTimeout;
+  const cappedCandidates = orderedCandidates.slice(0, Math.min(24, Math.max(1, Number(mgr.maxCandidatesPerRequest) || 12)));
 
   for (let candIdx = 0; candIdx < cappedCandidates.length; candIdx++) {
     const cand = cappedCandidates[candIdx];

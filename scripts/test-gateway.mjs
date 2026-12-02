@@ -1174,17 +1174,17 @@ async function run() {
 
   // 43. Modern WebApp UI, PWA Manifest & Interactive Telegram Bot Endpoints
   {
-    const htmlHome = await fetch(`${BASE}/`, { headers: { Accept: 'text/html' } });
+    const htmlHome = await fetch(`${baseUrl}/`, { headers: { Accept: 'text/html' } });
     assert.equal(htmlHome.status, 200);
     const homeBody = await htmlHome.text();
     assert.ok(homeBody.includes('Sentient AI') && homeBody.includes('renderMarkdown'), 'Expected WebApp HTML at GET / with Accept: text/html');
 
-    const appPage = await fetch(`${BASE}/app`);
+    const appPage = await fetch(`${baseUrl}/app`);
     assert.equal(appPage.status, 200);
     const appBody = await appPage.text();
-    assert.ok(appBody.includes('chatMessages') && appBody.includes('studioView'), 'Expected WebApp & Studio shells at GET /app');
+    assert.ok(appBody.includes('chatMsgs') && appBody.includes('studioView'), 'Expected WebApp & Studio shells at GET /app');
 
-    const manifestRes = await fetch(`${BASE}/manifest.webmanifest`);
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
     assert.equal(manifestRes.status, 200);
     const manifestJson = await manifestRes.json();
     assert.ok(manifestJson.name && manifestJson.start_url === '/app', 'Invalid PWA manifest');
@@ -1194,7 +1194,7 @@ async function run() {
     const tgStatus = await tgStatusRes.json();
     assert.equal(tgStatus.ok, true);
 
-    const tgBadSecret = await fetch(`${BASE}/telegram/webhook`, {
+    const tgBadSecret = await fetch(`${baseUrl}/telegram/webhook`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

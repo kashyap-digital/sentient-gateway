@@ -223,19 +223,18 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
       ? base.filter(c => candidateMatchesIntent(c, intent))
       : base.filter(c => !isModelDead(c.provider, c.model));
 
-    let finalPool = filtered.length ? filtered : base.filter(c => !isModelDead(c.provider, c.model));
-    if (intent?.hasTools) {
-      const verifiedPool = finalPool.filter(c => VERIFIED_TOOL_MODELS.has(`${c.provider}:${c.model}`));
-      if (verifiedPool.length) finalPool = verifiedPool;
-    }
+    const finalPool = filtered.length ? filtered : base.filter(c => !isModelDead(c.provider, c.model));
 
-    // Adaptive EWMA sort among candidates that have runtime latency telemetry
+    // Adaptive EWMA sort among candidates that have runtime latency telemetry,
+    // strictly keeping VERIFIED_TOOL_MODELS ahead of fallback candidates on tool requests
     const scored = finalPool.map((c, idx) => ({
       c,
       idx,
-      score: getModelPerfScore(c.provider, c.model)
+      score: getModelPerfScore(c.provider, c.model),
+      verified: intent?.hasTools && VERIFIED_TOOL_MODELS.has(`${c.provider}:${c.model}`) ? 1 : 0,
     }));
     scored.sort((a, b) => {
+      if (a.verified !== b.verified) return b.verified - a.verified;
       if (a.score !== null && b.score !== null) return b.score - a.score;
       return a.idx - b.idx;
     });

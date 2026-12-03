@@ -148,6 +148,7 @@ let watchdogState = {
   latestResearch: null
 };
 let lastWatchdogFlushAt = 0;
+let lastCodingTrafficAt = 0;
 let cacheEpoch = 1;
 const globalRpmBucket = { windowStart: 0, count: 0 };
 
@@ -1689,6 +1690,14 @@ export async function checkAndRollbackWatchdogIfWorse(env) {
     return { rolledBack: true, deltaFailRate, autoRollbackCount: watchdogState.autoRollbackCount };
   }
   return { rolledBack: false, deltaFailRate };
+}
+
+export function markCodingTraffic() {
+  lastCodingTrafficAt = Date.now();
+}
+
+export function isCodingLaneHot(windowMs = 90_000) {
+  return lastCodingTrafficAt > 0 && (Date.now() - lastCodingTrafficAt) < windowMs;
 }
 
 // PHASE 1: Re-export quota functions for router access

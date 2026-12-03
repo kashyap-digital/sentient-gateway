@@ -58,7 +58,9 @@ import {
   beatSubsystem,
   isSubsystemIsolated,
   forceReviveSubsystem,
-  getWatchdogStateSnapshot
+  getWatchdogStateSnapshot,
+  markCodingTraffic,
+  isCodingLaneHot
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -126,7 +128,11 @@ import {
   deleteSkill,
   listRemoteMcps,
   saveRemoteMcp,
-  deleteRemoteMcp
+  deleteRemoteMcp,
+  toggleRemoteMcp,
+  inspectRemoteMcpCapabilities,
+  refreshMcpOAuthToken,
+  getMcpCapabilityRegistry
 } from './skills.js';
 import {
   runGatewayAgentLoop,
@@ -464,12 +470,13 @@ function applySkillToPayload(request, body, forcedGroup) {
     .reduce((acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 0), 0);
   const hasRichClientSystem = clientSysLen > 1200;
 
+  const hasOpencodeHdr = Boolean(request.headers.get('x-opencode-session'));
   const applyKawaii = (reqPersona === 'kawaii' && explicitSkill?.id !== 'kawaii') && (
     Boolean(reqPersonaRaw && reqPersonaRaw.toLowerCase() === 'kawaii') ||
-    (!hasTools && !wantsJson && !isShortProbe && !hasRichClientSystem)
+    (!hasTools && !hasOpencodeHdr && !wantsJson && !isShortProbe && !hasRichClientSystem)
   );
 
-  const detectedSkill = (!explicitSkill && pCfg.autoSkills && !wantsJson && !isShortProbe && !hasRichClientSystem)
+  const detectedSkill = (!explicitSkill && pCfg.autoSkills && !hasTools && !hasOpencodeHdr && !wantsJson && !isShortProbe && !hasRichClientSystem)
     ? detectSkill(body.messages)
     : null;
   const activeSkill = explicitSkill || detectedSkill;
@@ -518,6 +525,9 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
   const skilled = applySkillToPayload(request, rawBody, forcedGroup);
   const body = skilled.body;
   forcedGroup = skilled.forcedGroup;
+  if (forcedGroup === 'coding' || (Array.isArray(body?.tools) && body.tools.length > 0) || request.headers.get('x-opencode-session')) {
+    markCodingTraffic();
+  }
 
   const mgr = getServerManagerConfig();
   const epoch = getCacheEpoch();
@@ -669,6 +679,9 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
   const skilled = applySkillToPayload(request, rawOpenAI, resolvedGroup === 'auto' ? null : resolvedGroup);
   const openaiPayload = skilled.body;
   const finalGroup = skilled.forcedGroup || (resolvedGroup === 'auto' ? 'auto' : resolvedGroup);
+  if (finalGroup === 'coding' || (Array.isArray(openaiPayload?.tools) && openaiPayload.tools.length > 0) || request.headers.get('x-opencode-session')) {
+    markCodingTraffic();
+  }
   const sessionKey = computeSessionKey(request, body, finalGroup || requestedModel);
 
   const result = await routeChatCompletion({ env, ctx, payload: openaiPayload, forcedGroup: finalGroup, sessionKey });
@@ -741,6 +754,9 @@ async function handleResponses(request, env, ctx) {
   const skilled = applySkillToPayload(request, rawOpenAI, null);
   const openaiPayload = skilled.body;
   const finalGroup = skilled.forcedGroup || null;
+  if (finalGroup === 'coding' || (Array.isArray(openaiPayload?.tools) && openaiPayload.tools.length > 0) || request.headers.get('x-opencode-session')) {
+    markCodingTraffic();
+  }
   const sessionKey = computeSessionKey(request, openaiPayload, finalGroup || openaiPayload.model);
   const noRedact = request.headers.get('x-no-redact') === 'true';
 
@@ -2075,11 +2091,44 @@ export default {
       if (request.method === 'GET' && path === '/v1/admin/mcps') {
         return jsonResponse({ ok: true, mcps: listRemoteMcps() });
       }
+      if (request.method === 'GET' && path === '/v1/admin/mcps/capabilities') {
+        return jsonResponse({ ok: true, ...getMcpCapabilityRegistry() });
+      }
       if (request.method === 'POST' && path === '/v1/admin/mcps') {
         let body;
         try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
         try {
           const mcp = await saveRemoteMcp(env, body || {});
+          return jsonResponse({ ok: true, mcp });
+        } catch (err) {
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      const inspMcp = path.match(/^\/v1\/admin\/mcps\/([a-zA-Z0-9_-]+)\/inspect$/);
+      if (request.method === 'POST' && inspMcp) {
+        try {
+          const mcp = await inspectRemoteMcpCapabilities(env, inspMcp[1]);
+          beatSubsystem('mcp_hub', { ok: true, latencyMs: mcp.status?.lastLatencyMs ?? null });
+          return jsonResponse({ ok: true, mcp });
+        } catch (err) {
+          beatSubsystem('mcp_hub', { ok: false, error: err.message });
+          return jsonResponse({ error: { message: err.message } }, 400);
+        }
+      }
+      const togMcp = path.match(/^\/v1\/admin\/mcps\/([a-zA-Z0-9_-]+)\/toggle$/);
+      if (request.method === 'POST' && togMcp) {
+        let body = {};
+        try { body = await request.json(); } catch {}
+        const cur = listRemoteMcps().find(m => m.id === togMcp[1]);
+        if (!cur) return jsonResponse({ error: { message: 'Remote MCP not found' } }, 404);
+        const nextEnabled = body?.enabled !== undefined ? Boolean(body.enabled) : !cur.enabled;
+        const mcp = await toggleRemoteMcp(env, togMcp[1], nextEnabled);
+        return jsonResponse({ ok: true, mcp });
+      }
+      const refMcp = path.match(/^\/v1\/admin\/mcps\/([a-zA-Z0-9_-]+)\/refresh$/);
+      if (request.method === 'POST' && refMcp) {
+        try {
+          const mcp = await refreshMcpOAuthToken(env, refMcp[1]);
           return jsonResponse({ ok: true, mcp });
         } catch (err) {
           return jsonResponse({ error: { message: err.message } }, 400);
@@ -2380,7 +2429,7 @@ export default {
         env,
         ctx,
         trigger: isResearchWindow ? 'cron_research' : 'cron_heartbeat',
-        withAi: true,
+        withAi: !isCodingLaneHot(),
         withResearch: isResearchWindow
       }).catch(() => {});
       // 3. Execute due durable KV cron schedules (delegating heavy jobs to Render or running on Edge)

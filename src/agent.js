@@ -204,8 +204,14 @@ async function executeAgentTool(env, ctx, name, args, remoteToolMap) {
 
   const remote = remoteToolMap.get(name);
   if (remote) {
-    const res = await callRemoteMcpTool(remote.mcpId, remote.originalName, args || {});
-    return typeof res === 'string' ? res : JSON.stringify(res);
+    try {
+      const res = await callRemoteMcpTool(remote.mcpId, remote.originalName, args || {}, env);
+      beatSubsystem('mcp_hub', { ok: true });
+      return typeof res === 'string' ? res : JSON.stringify(res);
+    } catch (err) {
+      beatSubsystem('mcp_hub', { ok: false, error: err?.message });
+      return JSON.stringify({ error: err?.message || 'Remote MCP tool execution failed' });
+    }
   }
 
   return JSON.stringify({ error: `Unknown tool: ${name}` });
@@ -234,7 +240,7 @@ export async function runGatewayAgentLoop({
 
   const remoteTools = (Array.isArray(useMcps) && useMcps.length === 0)
     ? []
-    : await discoverRemoteMcpTools(Array.isArray(useMcps) ? useMcps : null);
+    : await discoverRemoteMcpTools(Array.isArray(useMcps) ? useMcps : null, env);
 
   const remoteToolMap = new Map();
   const tools = [...BUILTIN_AGENT_TOOLS];

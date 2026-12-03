@@ -1274,6 +1274,70 @@ async function run() {
     }
   }
 
+  // 46. Hardened MCP Client Discovery, Trust Policy, Enable/Disable & Capability Registry
+  {
+    const ssrfRes = await api('/v1/admin/mcps', {
+      body: { id: 'ci-bad-mcp', url: 'http://127.0.0.1:9000/mcp' }
+    });
+    assert.equal(ssrfRes.status, 400, 'Expected SSRF local HTTP MCP URL to be rejected');
+
+    const testMcpId = 'ci-self-mcp';
+    try {
+      if (baseUrl.startsWith('https://')) {
+        const regRes = await api('/v1/admin/mcps', {
+          body: {
+            id: testMcpId,
+            name: 'CI Self MCP',
+            url: `${baseUrl}/mcp`,
+            bearerToken: token,
+            trustTier: 'standard',
+            allowedTools: ['gateway_status', 'gateway_chat'],
+            blockedTools: ['gateway_manage_server']
+          }
+        });
+        assert.equal(regRes.status, 200);
+        const regJ = await regRes.json();
+        assert.equal(regJ.mcp?.trustTier, 'standard');
+
+        const inspRes = await api(`/v1/admin/mcps/${testMcpId}/inspect`, { method: 'POST', body: {} });
+        assert.equal(inspRes.status, 200);
+        const inspJ = await inspRes.json();
+        assert.equal(inspJ.ok, true);
+        assert.ok((inspJ.mcp?.capabilities?.tools || []).length >= 5, 'Expected discovered MCP tools');
+        assert.ok((inspJ.mcp?.capabilities?.resources || []).length >= 5, 'Expected discovered MCP resources');
+        assert.ok((inspJ.mcp?.capabilities?.prompts || []).length >= 5, 'Expected discovered MCP prompts');
+        const gwStatusTool = inspJ.mcp.capabilities.tools.find(t => t.name === 'gateway_status');
+        assert.equal(gwStatusTool?.permitted, true);
+        const blockedTool = inspJ.mcp.capabilities.tools.find(t => t.name === 'gateway_manage_server');
+        assert.equal(blockedTool?.permitted, false);
+
+        const capRes = await api('/v1/admin/mcps/capabilities');
+        assert.equal(capRes.status, 200);
+        const capJ = await capRes.json();
+        assert.ok((capJ.tools || []).some(t => t.mcpId === testMcpId), 'Expected inspected MCP tools in capability registry');
+
+        const togOff = await api(`/v1/admin/mcps/${testMcpId}/toggle`, { body: { enabled: false } });
+        assert.equal(togOff.status, 200);
+        assert.equal((await togOff.json()).mcp?.enabled, false);
+
+        const togOn = await api(`/v1/admin/mcps/${testMcpId}/toggle`, { body: { enabled: true } });
+        assert.equal(togOn.status, 200);
+        assert.equal((await togOn.json()).mcp?.enabled, true);
+
+        const refRes = await api(`/v1/admin/mcps/${testMcpId}/refresh`, { method: 'POST', body: {} });
+        assert.equal(refRes.status, 200);
+
+        console.log(`✓ Hardened MCP Client [tools=${inspJ.mcp.capabilities.tools.length}, resources=${inspJ.mcp.capabilities.resources.length}, prompts=${inspJ.mcp.capabilities.prompts.length}]`);
+      } else {
+        const capRes = await api('/v1/admin/mcps/capabilities');
+        assert.equal(capRes.status, 200);
+        console.log('✓ Hardened MCP Client [SSRF + capabilities guard OK]');
+      }
+    } finally {
+      await api(`/v1/admin/mcps/${testMcpId}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

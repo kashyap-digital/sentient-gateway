@@ -7,6 +7,7 @@ import {
   getSkill,
   listSkills,
   saveSkill,
+  compileSkillSystemPrompt,
   discoverRemoteMcpTools,
   callRemoteMcpTool
 } from './skills.js';
@@ -234,17 +235,33 @@ export async function runGatewayAgentLoop({
   if (skill) {
     workingMsgs.unshift({
       role: 'system',
-      content: `[Active Skill: ${skill.name}]\n${skill.systemPrompt}`
+      content: `[Active Skill: ${skill.name} v${skill.version || '1.0.0'} | Permissions: ${(skill.requiredPermissions || ['read']).join(',')}]\n${compileSkillSystemPrompt(skill)}`
     });
   }
 
-  const remoteTools = (Array.isArray(useMcps) && useMcps.length === 0)
+  const effectiveUseMcps = Array.isArray(useMcps)
+    ? useMcps
+    : (skill?.requiredMcps?.length ? skill.requiredMcps : null);
+
+  const remoteTools = (Array.isArray(effectiveUseMcps) && effectiveUseMcps.length === 0)
     ? []
-    : await discoverRemoteMcpTools(Array.isArray(useMcps) ? useMcps : null, env);
+    : await discoverRemoteMcpTools(Array.isArray(effectiveUseMcps) ? effectiveUseMcps : null, env);
+
+  const allowConsequential = !skill || (skill.requiredPermissions || []).includes('consequential');
+  const reqTools = skill?.requiredTools?.length && !skill.requiredTools.includes('*')
+    ? new Set(skill.requiredTools)
+    : null;
 
   const remoteToolMap = new Map();
-  const tools = [...BUILTIN_AGENT_TOOLS];
+  let tools = [...BUILTIN_AGENT_TOOLS];
+  if (reqTools) {
+    tools = tools.filter(t => reqTools.has(t.function?.name));
+  }
   for (const rt of remoteTools) {
+    if (!allowConsequential && rt.riskLevel === 'consequential') continue;
+    if (reqTools && !reqTools.has(rt.originalName) && !reqTools.has(rt.namespacedName) && !(skill?.requiredMcps || []).includes(rt.mcpId)) {
+      continue;
+    }
     remoteToolMap.set(rt.namespacedName, rt);
     tools.push({
       type: 'function',

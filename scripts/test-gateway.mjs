@@ -1338,6 +1338,84 @@ async function run() {
     }
   }
 
+  // 47. Dynamic Versioned Skills Engine (Semver, Least-Privilege Import, Toggle, Export & Rollback)
+  {
+    const verSkId = 'ci-versioned-skill';
+    const impSkId = 'ci-imported-skill';
+    try {
+      const s1 = await api('/v1/skills', {
+        body: {
+          id: verSkId,
+          name: 'CI Versioned Skill',
+          group: 'agent',
+          requiredPermissions: ['read', 'reversible'],
+          requiredTools: ['web_fetch'],
+          executionProcedure: '1. Inspect URL. 2. Validate output.',
+          securityRestrictions: 'Read-only.',
+          systemPrompt: 'V1 system instruction'
+        }
+      });
+      assert.equal(s1.status, 200);
+      const s1J = await s1.json();
+      assert.equal(s1J.skill?.version, '1.0.0');
+
+      const s2 = await api('/v1/skills', {
+        body: {
+          id: verSkId,
+          name: 'CI Versioned Skill',
+          group: 'agent',
+          systemPrompt: 'V2 updated instruction'
+        }
+      });
+      assert.equal(s2.status, 200);
+      const s2J = await s2.json();
+      assert.equal(s2J.skill?.version, '1.0.1');
+      assert.ok((s2J.skill?.versions || []).length >= 1, 'Expected v1.0.0 in version history');
+
+      const togOff = await api(`/v1/skills/${verSkId}/toggle`, { body: { enabled: false } });
+      assert.equal(togOff.status, 200);
+      assert.equal((await togOff.json()).skill?.enabled, false);
+
+      const togOn = await api(`/v1/skills/${verSkId}/toggle`, { body: { enabled: true } });
+      assert.equal(togOn.status, 200);
+      assert.equal((await togOn.json()).skill?.enabled, true);
+
+      const rb = await api(`/v1/skills/${verSkId}/rollback`, { body: { version: '1.0.0' } });
+      assert.equal(rb.status, 200);
+      const rbJ = await rb.json();
+      assert.equal(rbJ.skill?.version, '1.0.0');
+      assert.ok(rbJ.skill?.systemPrompt.includes('V1 system instruction'));
+
+      // Least-privilege import test: imported skill cannot silently claim 'consequential'
+      const imp = await api('/v1/skills/import', {
+        body: {
+          skill: {
+            id: impSkId,
+            name: 'Imported Analyst',
+            requiredPermissions: ['read', 'consequential'],
+            systemPrompt: 'Analyze reports safely.'
+          }
+        }
+      });
+      assert.equal(imp.status, 200);
+      const impJ = await imp.json();
+      assert.ok(!impJ.imported?.[0]?.requiredPermissions?.includes('consequential'), 'Imported skill must not escalate to consequential');
+
+      const expRes = await api(`/v1/skills/${verSkId}/export`);
+      assert.equal(expRes.status, 200);
+      const expJ = await expRes.json();
+      assert.equal(expJ.skill?.id, verSkId);
+
+      const allSk = await api('/v1/skills?all=true').then(r => r.json());
+      assert.ok((allSk.skills || []).length >= 22, `Expected >=22 built-in + custom skills, got ${allSk.skills?.length}`);
+
+      console.log(`✓ Versioned Skills Engine [rollback=1.0.0, total=${allSk.skills.length}, importCap=OK]`);
+    } finally {
+      await api(`/v1/skills/${verSkId}`, { method: 'DELETE' }).catch(() => {});
+      await api(`/v1/skills/${impSkId}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

@@ -126,6 +126,10 @@ import {
   savePersonaConfig,
   saveSkill,
   deleteSkill,
+  compileSkillSystemPrompt,
+  toggleSkill,
+  rollbackSkillVersion,
+  importSkillsBundle,
   listRemoteMcps,
   saveRemoteMcp,
   deleteRemoteMcp,
@@ -490,7 +494,7 @@ function applySkillToPayload(request, body, forcedGroup) {
     }
   }
   if (activeSkill?.systemPrompt) {
-    injectedSys.push({ role: 'system', content: `[Active Skill: ${activeSkill.name}]\n${activeSkill.systemPrompt}` });
+    injectedSys.push({ role: 'system', content: `[Active Skill: ${activeSkill.name} v${activeSkill.version || '1.0.0'}]\n${compileSkillSystemPrompt(activeSkill)}` });
   }
 
   const nextModel = modelStr.startsWith('skill:') && explicitSkill
@@ -2162,7 +2166,8 @@ export default {
     }
 
     if (request.method === 'GET' && path === '/v1/skills') {
-      return jsonResponse({ ok: true, skills: listSkills() });
+      const includeDisabled = url.searchParams.get('all') === 'true';
+      return jsonResponse({ ok: true, skills: listSkills({ includeDisabled }) });
     }
     if (request.method === 'POST' && path === '/v1/skills') {
       if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
@@ -2174,6 +2179,47 @@ export default {
       } catch (err) {
         return jsonResponse({ error: { message: err.message } }, 400);
       }
+    }
+    if (request.method === 'POST' && path === '/v1/skills/import') {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      try {
+        const imported = await importSkillsBundle(env, body || {});
+        return jsonResponse({ ok: true, imported });
+      } catch (err) {
+        return jsonResponse({ error: { message: err.message } }, 400);
+      }
+    }
+    const togSk = path.match(/^\/v1\/skills\/([a-zA-Z0-9_-]+)\/toggle$/);
+    if (request.method === 'POST' && togSk) {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      let body = {};
+      try { body = await request.json(); } catch {}
+      const cur = listSkills({ includeDisabled: true }).find(s => s.id === togSk[1]);
+      if (!cur) return jsonResponse({ error: { message: 'Skill not found' } }, 404);
+      const nextEnabled = body?.enabled !== undefined ? Boolean(body.enabled) : !cur.enabled;
+      const skill = await toggleSkill(env, togSk[1], nextEnabled);
+      return jsonResponse({ ok: true, skill });
+    }
+    const rbSk = path.match(/^\/v1\/skills\/([a-zA-Z0-9_-]+)\/rollback$/);
+    if (request.method === 'POST' && rbSk) {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      let body = {};
+      try { body = await request.json(); } catch {}
+      try {
+        const skill = await rollbackSkillVersion(env, rbSk[1], body?.version || null);
+        return jsonResponse({ ok: true, skill });
+      } catch (err) {
+        return jsonResponse({ error: { message: err.message } }, 400);
+      }
+    }
+    const expSk = path.match(/^\/v1\/skills\/([a-zA-Z0-9_-]+)\/export$/);
+    if (request.method === 'GET' && expSk) {
+      const sk = listSkills({ includeDisabled: true }).find(s => s.id === expSk[1]);
+      if (!sk) return jsonResponse({ error: { message: 'Skill not found' } }, 404);
+      const { versions, ...manifest } = sk;
+      return jsonResponse({ ok: true, skill: manifest });
     }
     const delSk = path.match(/^\/v1\/skills\/([a-zA-Z0-9_-]+)$/);
     if (request.method === 'DELETE' && delSk) {

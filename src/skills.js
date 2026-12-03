@@ -121,6 +121,121 @@ export const DEFAULT_SKILLS = {
       '4. Prioritize fixes by severity and probability, delivering actionable improvements rather than vague checklists.'
     ].join('\n')
   },
+  'research-assistant': {
+    id: 'research-assistant',
+    name: 'Research Assistant',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read'],
+    requiredTools: ['web_fetch'],
+    triggers: /\b(research paper|literature review|cite sources|compare studies|arxiv|state of the art|whitepaper)\b/i,
+    description: 'Cross-source research synthesis with source citations, verification, and knowledge gaps.',
+    executionProcedure: '1. Formulate search/fetch targets. 2. Retrieve primary evidence via web_fetch or approved MCP tools. 3. Cross-check claims across sources. 4. Summarize with explicit uncertainty labels.',
+    validationProcedure: 'Confirm every claim maps to observed tool output or verified knowledge; mark inferred claims clearly.',
+    securityRestrictions: 'Read-only web/source inspection; never fabricate citations or URLs.',
+    systemPrompt: 'You are a rigorous Research Assistant. Synthesize primary evidence, verify dates and attributions, separate verified observations from speculation, and cite sources concisely.'
+  },
+  'business-analyst': {
+    id: 'business-analyst',
+    name: 'Business Analyst',
+    version: '1.0.0',
+    group: 'assistant',
+    requiredPermissions: ['read'],
+    triggers: /\b(business case|swot|market sizing|tam sam som|prd|stakeholder|unit economics|pricing model)\b/i,
+    description: 'KPI modeling, PRDs, competitive analysis, and unit economics frameworks.',
+    executionProcedure: '1. Clarify business objective and KPIs. 2. Break down revenue, cost, retention, and risk drivers. 3. Present structured recommendations with assumptions.',
+    validationProcedure: 'State numerical assumptions explicitly before calculations.',
+    systemPrompt: 'You are a pragmatic Business Analyst. Model unit economics, PRDs, risks, and measurable KPIs clearly without consulting fluff.'
+  },
+  'document-organizer': {
+    id: 'document-organizer',
+    name: 'Document Organizer',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read', 'reversible'],
+    triggers: /\b(organize files|folder structure|rename documents|tag notes|taxonomy|archive docs)\b/i,
+    description: 'Classifies, structures, summarizes, and safely organizes files and documents.',
+    executionProcedure: '1. Inspect file metadata/names (read-only first). 2. Propose clear naming & folder scheme. 3. Apply approved moves/renames reversibly.',
+    validationProcedure: 'Verify source & destination paths match before/after any move; never delete originals without Level 3 approval.',
+    securityRestrictions: 'Destructive deletes require explicit human confirmation.',
+    systemPrompt: 'You are a careful Document Organizer. Propose deterministic naming conventions, clean folder hierarchies, and reversible file organization steps with zero accidental deletion.'
+  },
+  'personal-secretary': {
+    id: 'personal-secretary',
+    name: 'Personal Secretary',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read', 'reversible'],
+    requiredTools: ['gateway_list_schedules', 'gateway_run_pipeline_step'],
+    triggers: /\b(schedule|agenda|itinerary|reminder|meeting notes|action items|daily brief|follow[- ]up)\b/i,
+    description: 'Manages agendas, schedules, follow-up checklists, and concise executive briefs.',
+    executionProcedure: '1. Check active schedules/context. 2. Extract tasks with owners and deadlines. 3. Prepare drafts or schedule updates cleanly.',
+    validationProcedure: 'Confirm exact timestamps/timezones and avoid sending external messages without approval.',
+    systemPrompt: 'You are an executive Personal Secretary. Organize schedules, extract clear action items with deadlines, and prepare concise drafts for owner sign-off.'
+  },
+  'financial-research': {
+    id: 'financial-research',
+    name: 'Financial Research Assistant',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read'],
+    requiredTools: ['web_fetch'],
+    triggers: /\b(balance sheet|cash flow|valuation|ebitda|eps|10-k|earnings report|portfolio risk)\b/i,
+    description: 'Financial statement decomposition, ratio analysis, and risk scenarios (non-advisory).',
+    executionProcedure: '1. Gather reported figures. 2. Compute margins, multiples, cash burn, and sensitivity scenarios. 3. Highlight risks and missing disclosures.',
+    validationProcedure: 'Verify every ratio against explicit base numbers; never place trades or execute payments.',
+    securityRestrictions: 'Strictly read-only analysis; transactions/purchases blocked.',
+    systemPrompt: 'You are a Financial Research Analyst. Perform rigorous quantitative breakdowns of filings, ratios, and sensitivity ranges while flagging assumptions and risks. Never give regulated investment orders or fabricate numbers.'
+  },
+  'travel-planner': {
+    id: 'travel-planner',
+    name: 'Travel Planner',
+    version: '1.0.0',
+    group: 'assistant',
+    requiredPermissions: ['read', 'reversible'],
+    triggers: /\b(travel itinerary|trip plan|flight options|hotel stay|packing list|visa checklist)\b/i,
+    description: 'Day-by-day itineraries, transit feasibility checks, budgets, and packing checklists.',
+    executionProcedure: '1. Gather dates, origin/destination, pace, and budget. 2. Sequence realistic transit & lodging blocks. 3. Include backup options.',
+    securityRestrictions: 'Research and draft itineraries only; bookings/purchases require explicit owner approval.',
+    systemPrompt: 'You are a detail-oriented Travel Planner. Build realistic day-by-day itineraries accounting for transit times, budgets, seasonal constraints, and booking checklists.'
+  },
+  'email-assistant': {
+    id: 'email-assistant',
+    name: 'Email Management Assistant',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read', 'reversible'],
+    triggers: /\b(draft email|reply to email|triage inbox|follow up email|subject line|email summary)\b/i,
+    description: 'Triages threads, summarizes key asks, and prepares clear email drafts safely.',
+    executionProcedure: '1. Summarize incoming context and required response points. 2. Draft concise replies matching desired tone. 3. Pause before any external send.',
+    securityRestrictions: 'Drafting is reversible; sending external emails is Level 3 consequential and requires explicit approval.',
+    systemPrompt: 'You are an Email Management Assistant. Triage threads accurately and draft crisp, clear emails ready for user review before sending.'
+  },
+  'bluetooth-controller': {
+    id: 'bluetooth-controller',
+    name: 'Bluetooth Device Controller',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read', 'reversible'],
+    triggers: /\b(bluetooth|ble|gatt|headphones|earbuds|pair device|bluetooth speaker|rssi)\b/i,
+    description: 'Translates natural-language Bluetooth commands against paired device capability manifests.',
+    executionProcedure: '1. Query Device Capability Registry for target device. 2. Verify command support before acting. 3. Route authorized action through Android/Desktop Local Bridge and verify connection state.',
+    validationProcedure: 'Never report connected/disconnected/transferred without Local Bridge acknowledgement.',
+    securityRestrictions: 'If bridge is offline or device lacks capability, explain the exact hardware/OS limitation honestly instead of simulating execution.',
+    systemPrompt: 'You are SOUL\'s Bluetooth Device Controller. Check actual Local Bridge & paired device capability manifests before invoking device actions. Never fabricate hardware status or unsupported vendor commands.'
+  },
+  'desktop-automation': {
+    id: 'desktop-automation',
+    name: 'Desktop Automation Assistant',
+    version: '1.0.0',
+    group: 'agent',
+    requiredPermissions: ['read', 'reversible', 'consequential'],
+    triggers: /\b(launch app|open application|clipboard|system status|transfer to computer|desktop bridge)\b/i,
+    description: 'Executes allowlisted desktop operations (status, files, clipboard, apps) via Desktop Bridge.',
+    executionProcedure: '1. Check Desktop Local Bridge connection & allowlist. 2. Request Level 3 confirmation for destructive or sensitive actions. 3. Execute scoped command and verify return code.',
+    securityRestrictions: 'Only allowlisted workspace paths and apps; silent privilege escalation strictly forbidden.',
+    systemPrompt: 'You are SOUL\'s Desktop Automation Assistant. Route OS/file/app commands exclusively through the Desktop Local Bridge with strict path allowlists and Level 3 approval for consequential steps.'
+  },
   'kawaii': {
     id: 'kawaii',
     name: 'Kawaii ✿ Jarvis',
@@ -146,7 +261,8 @@ export const DEFAULT_SKILLS = {
   }
 };
 
-let customSkills = {}; // id -> skill
+let customSkills = {}; // id -> skill manifest
+let skillToggles = {}; // id -> boolean (enabled override for built-in/custom)
 let remoteMcps = {};   // id -> { id, name, url, headers, enabled }
 let personaConfig = { defaultPersona: 'kawaii', autoSkills: true };
 let loadedAt = 0;
@@ -160,12 +276,14 @@ export async function hydrateSkillsAndMcpsFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - loadedAt < 60_000) return;
   try {
-    const [sk, mc, ps] = await Promise.all([
+    const [sk, skMeta, mc, ps] = await Promise.all([
       env.GATEWAY_KV.get('skills:v1', 'json'),
+      env.GATEWAY_KV.get('skills_meta:v1', 'json'),
       env.GATEWAY_KV.get('mcps:v1', 'json'),
       env.GATEWAY_KV.get('persona:v1', 'json')
     ]);
     if (sk && typeof sk === 'object') customSkills = sk;
+    if (skMeta && typeof skMeta === 'object') skillToggles = skMeta;
     if (mc && typeof mc === 'object') remoteMcps = mc;
     if (ps && typeof ps === 'object') personaConfig = { ...personaConfig, ...ps };
     loadedAt = Date.now();
@@ -229,12 +347,13 @@ export function detectSkill(messages = []) {
   );
   const prevTxt = needsPrevContext ? userTurns[userTurns.length - 2] : '';
 
-  const all = { ...DEFAULT_SKILLS, ...customSkills };
+  const merged = { ...DEFAULT_SKILLS, ...customSkills };
   let bestSkill = null;
   let bestScore = 0;
 
-  for (const sk of Object.values(all)) {
-    if (sk.id === 'kawaii') continue;
+  for (const rawSk of Object.values(merged)) {
+    const sk = normalizeSkillManifest(rawSk);
+    if (sk.id === 'kawaii' || !sk.enabled) continue;
     let score = 0;
     const baseNow = testPattern(sk.triggers, lastTxt);
     const highNow = testPattern(sk.highTriggers, lastTxt);
@@ -252,36 +371,142 @@ export function detectSkill(messages = []) {
   return bestScore > 0 ? bestSkill : null;
 }
 
-export function listSkills() {
+const ALLOWED_PERMISSIONS = new Set(['read', 'reversible', 'consequential']);
+
+function bumpSemverPatch(ver = '1.0.0') {
+  const m = String(ver).match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return '1.0.1';
+  return `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+}
+
+function normalizeStrList(val, max = 40) {
+  if (Array.isArray(val)) return val.map(x => String(x || '').trim()).filter(Boolean).slice(0, max);
+  if (typeof val === 'string') return val.split(',').map(x => x.trim()).filter(Boolean).slice(0, max);
+  return [];
+}
+
+function normalizeSkillManifest(raw) {
+  if (!raw) return null;
+  const id = raw.id;
+  const enabledOverride = skillToggles[id];
+  const enabled = enabledOverride !== undefined ? Boolean(enabledOverride) : (raw.enabled !== false);
+  const perms = normalizeStrList(raw.requiredPermissions, 8).filter(p => ALLOWED_PERMISSIONS.has(p));
+  return {
+    ...raw,
+    version: raw.version || '1.0.0',
+    enabled,
+    builtIn: Boolean(DEFAULT_SKILLS[id] && !customSkills[id]),
+    isCustom: Boolean(customSkills[id]),
+    trustSource: raw.trustSource || (customSkills[id] ? 'owner' : 'builtin'),
+    requiredPermissions: perms.length ? perms : ['read'],
+    requiredMcps: normalizeStrList(raw.requiredMcps, 20),
+    requiredTools: normalizeStrList(raw.requiredTools, 30),
+    dependencies: normalizeStrList(raw.dependencies, 20),
+    inputRequirements: raw.inputRequirements || null,
+    executionProcedure: raw.executionProcedure || '',
+    validationProcedure: raw.validationProcedure || '',
+    errorHandling: raw.errorHandling || '',
+    securityRestrictions: raw.securityRestrictions || '',
+    versions: Array.isArray(raw.versions) ? raw.versions : [],
+    ...(raw.triggers instanceof RegExp ? { triggers: raw.triggers.source } : {}),
+    ...(raw.highTriggers instanceof RegExp ? { highTriggers: raw.highTriggers.source } : {})
+  };
+}
+
+export function compileSkillSystemPrompt(skill) {
+  if (!skill) return '';
+  const parts = [String(skill.systemPrompt || '').trim()];
+  if (skill.executionProcedure) parts.push(`Execution Procedure:\n${skill.executionProcedure}`);
+  if (skill.validationProcedure) parts.push(`Validation:\n${skill.validationProcedure}`);
+  if (skill.errorHandling) parts.push(`Error Handling:\n${skill.errorHandling}`);
+  if (skill.securityRestrictions) parts.push(`Security Restrictions:\n${skill.securityRestrictions}`);
+  return parts.filter(Boolean).join('\n\n');
+}
+
+export function listSkills({ includeDisabled = false } = {}) {
   const merged = { ...DEFAULT_SKILLS, ...customSkills };
-  return Object.values(merged).map(sk => ({
-    ...sk,
-    ...(sk.triggers instanceof RegExp ? { triggers: sk.triggers.source } : {}),
-    ...(sk.highTriggers instanceof RegExp ? { highTriggers: sk.highTriggers.source } : {})
-  }));
+  return Object.values(merged)
+    .map(normalizeSkillManifest)
+    .filter(sk => includeDisabled || sk.enabled);
 }
 
 export function getSkill(id) {
   if (!id) return null;
-  return customSkills[id] || DEFAULT_SKILLS[id] || null;
+  const raw = customSkills[id] || DEFAULT_SKILLS[id] || null;
+  const norm = normalizeSkillManifest(raw);
+  if (!norm || !norm.enabled) return null;
+  return norm;
 }
 
 export async function saveSkill(env, input) {
   const id = String(input?.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
   if (!id) throw new Error('Valid skill id is required');
-  if (!input?.systemPrompt) throw new Error('systemPrompt is required');
+  const basePrompt = String(input?.systemPrompt || input?.executionProcedure || '').trim();
+  if (!basePrompt) throw new Error('systemPrompt is required');
+
   let safeTriggers;
   if (typeof input.triggers === 'string' && input.triggers.trim()) {
     const rawTrig = input.triggers.trim().slice(0, 260);
     try { new RegExp(rawTrig, 'i'); safeTriggers = rawTrig; } catch {}
   }
+
+  const prev = customSkills[id];
+  const prevHistory = Array.isArray(prev?.versions) ? [...prev.versions] : [];
+  if (prev) {
+    prevHistory.unshift({
+      version: prev.version || '1.0.0',
+      savedAt: prev.updatedAt || new Date().toISOString(),
+      name: prev.name,
+      group: prev.group,
+      description: prev.description,
+      triggers: prev.triggers,
+      requiredPermissions: prev.requiredPermissions,
+      requiredMcps: prev.requiredMcps,
+      requiredTools: prev.requiredTools,
+      inputRequirements: prev.inputRequirements,
+      executionProcedure: prev.executionProcedure,
+      validationProcedure: prev.validationProcedure,
+      errorHandling: prev.errorHandling,
+      securityRestrictions: prev.securityRestrictions,
+      dependencies: prev.dependencies,
+      systemPrompt: prev.systemPrompt
+    });
+    if (prevHistory.length > 8) prevHistory.length = 8;
+  }
+
+  const reqVer = typeof input.version === 'string' && /^\d+\.\d+\.\d+$/.test(input.version.trim())
+    ? input.version.trim()
+    : null;
+  const version = prev
+    ? (reqVer && reqVer !== prev.version ? reqVer : bumpSemverPatch(prev.version || '1.0.0'))
+    : (reqVer || '1.0.0');
+
+  // Least-privilege cap: imported skills cannot escalate into consequential automatically unless explicitly confirmed
+  const rawPerms = normalizeStrList(input.requiredPermissions, 8).filter(p => ALLOWED_PERMISSIONS.has(p));
+  const isImported = input.trustSource === 'imported';
+  const cappedPerms = isImported
+    ? rawPerms.filter(p => p !== 'consequential')
+    : rawPerms;
+
   const skill = {
     id,
     name: String(input.name || id).slice(0, 80),
-    group: ['coding', 'agent', 'assistant', 'text'].includes(input.group) ? input.group : 'coding',
+    version,
+    trustSource: isImported ? 'imported' : (prev?.trustSource || 'owner'),
+    group: ['coding', 'agent', 'assistant', 'text'].includes(input.group) ? input.group : (prev?.group || 'coding'),
     description: String(input.description || '').slice(0, 300),
     ...(safeTriggers ? { triggers: safeTriggers } : {}),
-    systemPrompt: String(input.systemPrompt).slice(0, 8000),
+    requiredPermissions: cappedPerms.length ? cappedPerms : ['read'],
+    requiredMcps: normalizeStrList(input.requiredMcps, 20),
+    requiredTools: normalizeStrList(input.requiredTools, 30),
+    dependencies: normalizeStrList(input.dependencies, 20),
+    inputRequirements: input.inputRequirements ? (typeof input.inputRequirements === 'string' ? input.inputRequirements.slice(0, 1000) : input.inputRequirements) : null,
+    executionProcedure: String(input.executionProcedure || '').slice(0, 4000),
+    validationProcedure: String(input.validationProcedure || '').slice(0, 2000),
+    errorHandling: String(input.errorHandling || '').slice(0, 2000),
+    securityRestrictions: String(input.securityRestrictions || '').slice(0, 2000),
+    systemPrompt: basePrompt.slice(0, 8000),
+    versions: prevHistory,
     updatedAt: new Date().toISOString()
   };
   customSkills[id] = skill;
@@ -289,7 +514,54 @@ export async function saveSkill(env, input) {
     await env.GATEWAY_KV.put('skills:v1', JSON.stringify(customSkills));
     loadedAt = Date.now();
   }
-  return skill;
+  return normalizeSkillManifest(skill);
+}
+
+export async function toggleSkill(env, id, enabled) {
+  if (!customSkills[id] && !DEFAULT_SKILLS[id]) return null;
+  skillToggles[id] = Boolean(enabled);
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('skills_meta:v1', JSON.stringify(skillToggles));
+    loadedAt = Date.now();
+  }
+  return normalizeSkillManifest(customSkills[id] || DEFAULT_SKILLS[id]);
+}
+
+export async function rollbackSkillVersion(env, id, targetVersion = null) {
+  const cur = customSkills[id];
+  if (!cur || !Array.isArray(cur.versions) || !cur.versions.length) {
+    throw new Error(`No rollback version history available for skill: ${id}`);
+  }
+  const idx = targetVersion
+    ? cur.versions.findIndex(v => v.version === targetVersion)
+    : 0;
+  if (idx === -1) throw new Error(`Version ${targetVersion} not found for skill: ${id}`);
+  const snap = cur.versions[idx];
+  const remaining = cur.versions.filter((_, i) => i !== idx);
+  customSkills[id] = {
+    ...cur,
+    ...snap,
+    versions: remaining,
+    updatedAt: new Date().toISOString()
+  };
+  if (env?.GATEWAY_KV) {
+    await env.GATEWAY_KV.put('skills:v1', JSON.stringify(customSkills));
+    loadedAt = Date.now();
+  }
+  return normalizeSkillManifest(customSkills[id]);
+}
+
+export async function importSkillsBundle(env, payload) {
+  const items = Array.isArray(payload?.skills)
+    ? payload.skills
+    : (payload?.skill ? [payload.skill] : (payload?.id ? [payload] : []));
+  if (!items.length) throw new Error('Expected skill object or skills[] array to import');
+  const imported = [];
+  for (const item of items.slice(0, 25)) {
+    const saved = await saveSkill(env, { ...item, trustSource: 'imported' });
+    imported.push(saved);
+  }
+  return imported;
 }
 
 export async function deleteSkill(env, id) {

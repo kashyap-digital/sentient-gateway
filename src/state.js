@@ -209,6 +209,7 @@ export async function hydrateFromKV(env) {
       for (const item of logsRaw.slice(0, 80)) {
         if (item && typeof item === 'object') debugLogsRing.push(item);
       }
+      if (!recentLogs.length) recentLogs.push(...debugLogsRing.slice(0, 25));
     }
     if (evRaw && typeof evRaw === 'object') {
       evolutionState = {
@@ -1479,7 +1480,7 @@ export function getStatusSnapshot(env) {
     quota: getQuotaSnapshot(),
     activeStickySessions: sessionPins.size,
     virtualTokenCount: Object.keys(virtualTokens).length,
-    recentLogs: recentLogs.slice(0, 20),
+    recentLogs: (recentLogs.length ? recentLogs : debugLogsRing).slice(0, 20),
     modelLeaderboard: perfSummary.slice(0, 20),
     autoUpdate: {
       syncedAt: dynamicCatalog.syncedAt,

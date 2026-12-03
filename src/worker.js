@@ -1923,7 +1923,7 @@ export default {
         return jsonResponse({ ok: true, ingested: items.slice(0, 20).length });
       }
       if (request.method === 'POST' && path === '/v1/admin/sync/all') {
-        const syncRes = await syncFreeModelsCatalog(env);
+        const syncRes = await syncDynamicCatalog(env, ctx);
         const evoRes = await runServerEvolutionCycle(env);
         const persisted = await persistTelemetryAndLogsNow(env);
         const renderReload = getRenderBridgeStatus(env).configured

@@ -150,6 +150,11 @@ let customSkills = {}; // id -> skill
 let remoteMcps = {};   // id -> { id, name, url, headers, enabled }
 let personaConfig = { defaultPersona: 'kawaii', autoSkills: true };
 let loadedAt = 0;
+let localMcpOriginDispatcher = null;
+
+export function setLocalMcpDispatcher(fn) {
+  localMcpOriginDispatcher = typeof fn === 'function' ? fn : null;
+}
 
 export async function hydrateSkillsAndMcpsFromKV(env) {
   if (!env?.GATEWAY_KV) return;
@@ -595,6 +600,25 @@ async function rpcRemoteMcp(mcp, method, params = {}, timeoutMs = 10000, env = n
     const bodyObj = isNotification
       ? { jsonrpc: '2.0', method, params }
       : { jsonrpc: '2.0', id: Date.now(), method, params };
+    if (localMcpOriginDispatcher) {
+      const localRes = await localMcpOriginDispatcher(mcp, bodyObj);
+      if (localRes?.handled) {
+        if (localRes.status && localRes.status >= 400) {
+          throw new Error(`Remote MCP HTTP ${localRes.status}`);
+        }
+        const json = localRes.json;
+        if (json?.error) throw new Error(json.error.message || 'Remote MCP RPC error');
+        mcp.status = {
+          ...(mcp.status || {}),
+          state: 'connected',
+          consecutiveFailures: 0,
+          lastLatencyMs: Date.now() - t0,
+          lastError: null,
+          lastCheckedAt: new Date().toISOString()
+        };
+        return json?.result;
+      }
+    }
     const res = await fetch(mcp.url, {
       method: 'POST',
       headers: hdrs,
@@ -658,7 +682,12 @@ export async function inspectRemoteMcpCapabilities(env, id) {
     rpcRemoteMcp(mcp, 'prompts/list', {}, 6000, env)
   ]);
 
-  const toolsRaw = tRes.status === 'fulfilled' ? (tRes.value?.tools || []) : [];
+  if (tRes.status === 'rejected') {
+    await persistRemoteMcpsKV(env);
+    throw tRes.reason;
+  }
+
+  const toolsRaw = tRes.value?.tools || [];
   const resourcesRaw = rRes.status === 'fulfilled' ? (rRes.value?.resources || []) : [];
   const promptsRaw = pRes.status === 'fulfilled' ? (pRes.value?.prompts || []) : [];
 

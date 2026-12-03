@@ -132,7 +132,8 @@ import {
   toggleRemoteMcp,
   inspectRemoteMcpCapabilities,
   refreshMcpOAuthToken,
-  getMcpCapabilityRegistry
+  getMcpCapabilityRegistry,
+  setLocalMcpDispatcher
 } from './skills.js';
 import {
   runGatewayAgentLoop,
@@ -1468,6 +1469,25 @@ export default {
     }
 
     const mgrCfg = getServerManagerConfig();
+    setLocalMcpDispatcher(async (mcp, bodyObj) => {
+      try {
+        const tgt = new URL(mcp.url);
+        if (tgt.origin !== url.origin || tgt.pathname.replace(/\/+$/, '') !== '/mcp') {
+          return { handled: false };
+        }
+        const synReq = new Request(mcp.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(mcp.headers || {}) },
+          body: JSON.stringify(bodyObj)
+        });
+        const synAuth = await authenticateRequest(synReq, env);
+        if (!synAuth.ok) return { handled: true, status: 401, json: { error: { message: 'Unauthorized' } } };
+        const mcpOut = await handleMCPRequest(synReq, env, ctx, synAuth, routeChatCompletion);
+        return { handled: true, status: 200, json: mcpOut?.notification ? { result: {} } : mcpOut };
+      } catch {
+        return { handled: false };
+      }
+    });
     const isAdminOrMeta = path.startsWith('/v1/admin') || path === '/v1/status' || path === '/v1/groups' || path === '/v1/models' || path.startsWith('/v1/models/') || path === '/v1/sync' || path === '/v1/sync/clients';
     if (!isAdminOrMeta) {
       if (mgrCfg.maintenanceMode && request.headers.get('x-gateway-bypass-maintenance') !== 'true') {

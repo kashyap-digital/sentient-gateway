@@ -20,8 +20,21 @@ import {
   noteRenderBridgePing,
   getServerManagerConfig,
   savePublishPack,
-  listSchedules
+  listSchedules,
+  runServerEvolutionCycle,
+  runServerManagerAction,
+  updateServerManagerConfig,
+  getFilteredDebugLogs,
+  getSubsystemsSnapshot,
+  forceReviveSubsystem,
+  createPreHealCheckpoint,
+  recordWatchdogHealEvent,
+  checkAndRollbackWatchdogIfWorse,
+  recordDebugLog,
+  beatSubsystem
 } from './state.js';
+import { fetchExternalResearchChannel } from './sync.js';
+import { sendAlertNow } from './alerts.js';
 import { executeStructuredJson } from './structured.js';
 
 const BUILTIN_AGENT_TOOLS = [
@@ -1066,4 +1079,216 @@ export async function generateAndStorePublishPack({ env, ctx, title, chapterNumb
     durationMs: res.durationMs
   });
   return { ok: true, pack, trace: res.trace };
+}
+
+export async function runWatchdogSelfHealCycle({
+  env,
+  ctx,
+  trigger = 'manual',
+  withAi = true,
+  withResearch = false
+} = {}) {
+  const t0 = Date.now();
+  const actions = [];
+
+  // 1. Breakdown Guard: check if prior heal degraded metrics -> auto-rollback immediately
+  const rbCheck = await checkAndRollbackWatchdogIfWorse(env);
+  if (rbCheck.rolledBack) {
+    actions.push(`auto_rollback_triggered(#${rbCheck.autoRollbackCount})`);
+    await sendAlertNow(`Watchdog Auto-Rollback #${rbCheck.autoRollbackCount}`, rbCheck).catch(() => {});
+    return {
+      ok: true,
+      rolledBack: true,
+      actions,
+      diagnosis: 'Auto-rollback restored pre-heal baseline after post-heal error spike.',
+      durationMs: Date.now() - t0
+    };
+  }
+
+  // 2. Capture Pre-Heal Restore Point before touching any config
+  createPreHealCheckpoint();
+
+  const snap = getStatusSnapshot(env);
+  const subs = getSubsystemsSnapshot();
+  const mgr = getServerManagerConfig();
+  const errorLogs = getFilteredDebugLogs({ level: 'error', limit: 12 });
+  const recentAnyLogs = getFilteredDebugLogs({ limit: 15 });
+
+  // 3. Deterministic Self-Heal & Subsystem Revive
+  for (const [subName, hb] of Object.entries(subs)) {
+    if (hb.status === 'recovering') {
+      await forceReviveSubsystem(env, subName);
+      actions.push(`revived_subsystem:${subName}`);
+    }
+  }
+
+  const deadCount = snap.autoUpdate?.deadModels?.length || 0;
+  if (deadCount >= 12) {
+    await runServerManagerAction(env, 'clear_dead_models');
+    actions.push(`cleared_dead_models(${deadCount})`);
+  }
+
+  // Clear excessive key cooldowns if > 4 providers simultaneously stuck on temporary cooldowns
+  const cooledProvs = Object.entries(snap.providers || {}).filter(([, p]) => (p.cooldowns || []).length > 0 && p.availableKeys === 0);
+  if (cooledProvs.length >= 4) {
+    await runServerManagerAction(env, 'clear_cooldowns');
+    actions.push(`cleared_cooldowns(${cooledProvs.length}_providers)`);
+  }
+
+  // Dynamic routing safety switch during error bursts
+  const totalReqs = snap.telemetry?.totalRequests || 0;
+  const failRate = totalReqs > 10 ? (snap.telemetry.fail || 0) / totalReqs : 0;
+  if (failRate > 0.35 && mgr.routingMode !== 'resilient') {
+    await updateServerManagerConfig(env, { routingMode: 'resilient' });
+    actions.push('routing_mode->resilient');
+  } else if (failRate < 0.15 && mgr.routingMode === 'resilient') {
+    await updateServerManagerConfig(env, { routingMode: 'adaptive' });
+    actions.push('routing_mode->adaptive');
+  }
+
+  // Revive Render companion cleanly if configured & sleeping/circuit-open
+  if (snap.renderBridge?.configured && (!snap.renderBridge.warm || snap.renderBridge.circuitOpen)) {
+    const ping = await pingRenderHealth({ env });
+    if (ping.ok) {
+      await tryOffloadToRender({ env, ctx, path: '/internal/reload', method: 'POST', body: {}, timeoutMs: 4000 }).catch(() => {});
+      beatSubsystem('render_bridge', { ok: true, latencyMs: ping.latencyMs });
+      actions.push(`render_revived(${ping.latencyMs}ms)`);
+    }
+  }
+
+  // Run telemetry-based model promotion / quarantine cycle
+  const evo = await runServerEvolutionCycle(env);
+  if (evo?.summary?.promoted?.length || evo?.summary?.quarantined?.length) {
+    actions.push(`evolution_v${evo.epoch}(promoted=${evo.summary.promoted.length},quarantined=${evo.summary.quarantined.length})`);
+  }
+
+  // 4. arXiv + GitHub External Research Channel
+  let research = null;
+  if (withResearch) {
+    research = await fetchExternalResearchChannel();
+    actions.push(`research_scan(arxiv=${research.arxivPapers.length},github=${research.githubUpdates.length})`);
+  }
+
+  // 5. Watcher AI Triage & Full-Autopilot Skill Synthesis
+  let diagnosis = errorLogs.length
+    ? `Observed ${errorLogs.length} recent error log(s); deterministic heals applied.`
+    : 'All subsystems operating normally.';
+  let activatedUpgrade = null;
+
+  const shouldInvokeWatcherAi =
+    withAi && (errorLogs.length > 0 || withResearch || Object.values(subs).some(s => s.status !== 'healthy'));
+
+  if (shouldInvokeWatcherAi) {
+    const watcherSchema = {
+      type: 'object',
+      properties: {
+        diagnosis: { type: 'string' },
+        safeActions: { type: 'array', items: { type: 'string' } },
+        upgrade: {
+          type: 'object',
+          properties: {
+            create: { type: 'boolean' },
+            id: { type: 'string' },
+            name: { type: 'string' },
+            description: { type: 'string' },
+            triggerRegex: { type: 'string' },
+            systemPrompt: { type: 'string' }
+          },
+          required: ['create']
+        }
+      },
+      required: ['diagnosis', 'safeActions', 'upgrade']
+    };
+
+    const brief = {
+      trigger,
+      failRate: Number(failRate.toFixed(3)),
+      degradedSubsystems: Object.values(subs).filter(s => s.status !== 'healthy'),
+      recentErrors: errorLogs.slice(0, 6).map(l => ({ src: l.source, grp: l.group, prov: l.provider, mdl: l.model, st: l.status, msg: l.message })),
+      recentEvents: recentAnyLogs.slice(0, 5).map(l => `${l.level}:${l.source}:${l.message}`),
+      arxivTitles: (research?.arxivPapers || []).map(p => p.title).slice(0, 3),
+      githubUpdates: (research?.githubUpdates || []).map(g => `${g.repo}: ${g.message}`).slice(0, 4)
+    };
+
+    const aiRes = await executeStructuredJson({
+      env,
+      ctx,
+      forcedGroup: 'agent',
+      schema: watcherSchema,
+      payload: {
+        model: 'agent',
+        max_tokens: 700,
+        temperature: 0.15,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are Watcher AI inside an edge LLM gateway. Diagnose error spikes safely without causing downtime. ' +
+              'Only suggest safeActions from: ["clear_cooldowns","clear_dead_models","clear_sticky_sessions","flush_cache"]. ' +
+              'If arXiv/GitHub insights or recurring errors reveal a genuinely useful new cloud skill prompt, set upgrade.create=true with clean kebab-case id, concise name, description, safe regex, and systemPrompt; otherwise set upgrade.create=false.'
+          },
+          { role: 'user', content: JSON.stringify(brief) }
+        ]
+      }
+    }).catch(() => ({ ok: false }));
+
+    if (aiRes.ok && aiRes.json?.choices?.[0]?.message?.content) {
+      try {
+        const parsed = JSON.parse(aiRes.json.choices[0].message.content);
+        if (parsed.diagnosis) diagnosis = String(parsed.diagnosis).slice(0, 400);
+
+        const allowedSafe = new Set(['clear_cooldowns', 'clear_dead_models', 'clear_sticky_sessions', 'flush_cache']);
+        for (const act of (Array.isArray(parsed.safeActions) ? parsed.safeActions.slice(0, 3) : [])) {
+          if (allowedSafe.has(act)) {
+            await runServerManagerAction(env, act);
+            actions.push(`watcher_ai:${act}`);
+          }
+        }
+
+        // Full Autopilot: validate & activate non-core upgrade skill immediately
+        if (parsed.upgrade?.create && parsed.upgrade.id && parsed.upgrade.systemPrompt) {
+          const cleanId = String(parsed.upgrade.id).toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 40);
+          if (cleanId.length >= 4 && !cleanId.startsWith('http')) {
+            const saved = await saveSkill(env, {
+              id: cleanId,
+              name: String(parsed.upgrade.name || cleanId).slice(0, 60),
+              description: String(parsed.upgrade.description || 'Watcher AI synthesized skill').slice(0, 180),
+              preferredGroup: 'agent',
+              triggers: parsed.upgrade.triggerRegex ? [String(parsed.upgrade.triggerRegex).slice(0, 60)] : [],
+              systemPrompt: String(parsed.upgrade.systemPrompt).slice(0, 1200)
+            });
+            bumpConfigEpoch();
+            activatedUpgrade = { kind: 'skill', id: saved.id, name: saved.name };
+            actions.push(`autopilot_skill:${saved.id}`);
+          }
+        }
+      } catch {}
+    }
+  }
+
+  await recordWatchdogHealEvent(env, { diagnosis, actions, research, activatedUpgrade });
+  recordDebugLog({
+    source: 'watchdog',
+    group: trigger,
+    ok: true,
+    latencyMs: Date.now() - t0,
+    message: `Watchdog heal (${trigger}): ${actions.join(', ') || 'steady'}`,
+    detail: diagnosis
+  }, env);
+
+  if (actions.length > 0 && trigger !== 'ci') {
+    await sendAlertNow(`Watchdog Self-Heal (${trigger})`, { diagnosis, actions, activatedUpgrade }).catch(() => {});
+  }
+
+  return {
+    ok: true,
+    rolledBack: false,
+    trigger,
+    diagnosis,
+    actions,
+    activatedUpgrade,
+    research,
+    subsystems: getSubsystemsSnapshot(),
+    durationMs: Date.now() - t0
+  };
 }

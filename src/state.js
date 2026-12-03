@@ -124,7 +124,30 @@ const renderBridgeRuntime = {
   circuitOpenUntil: 0,
   lastProbeAt: null
 };
-let cacheEpoch = 1;
+const ISOLATABLE_SUBSYSTEMS = ['chat_router', 'agent_tools', 'mcp_hub', 'telegram_bot', 'render_bridge', 'cron_scheduler'];
+const subsystemHeartbeats = {};
+for (const sub of ISOLATABLE_SUBSYSTEMS) {
+  subsystemHeartbeats[sub] = {
+    name: sub,
+    status: 'healthy',
+    lastBeatAt: null,
+    consecutiveErrors: 0,
+    totalErrors: 0,
+    quarantinedUntil: 0,
+    isolatedReason: null,
+    lastLatencyMs: null
+  };
+}
+let watchdogState = {
+  autopilot: true,
+  lastHealAt: null,
+  lastDiagnosis: null,
+  healHistory: [],
+  preHealCheckpoint: null,
+  autoRollbackCount: 0,
+  latestResearch: null
+};
+let lastWatchdogFlushAt = 0;
 const globalRpmBucket = { windowStart: 0, count: 0 };
 
 const DEFAULT_EVOLUTION_STATE = {
@@ -153,8 +176,8 @@ export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
-    noteKvRead(10);
-    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw, logsRaw] = await Promise.all([
+    noteKvRead(11);
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw, logsRaw, wdRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
       env.GATEWAY_KV.get('deadmodels:v1', 'json'),
@@ -164,7 +187,8 @@ export async function hydrateFromKV(env) {
       env.GATEWAY_KV.get('evolution:v1', 'json'),
       env.GATEWAY_KV.get('schedules:v1', 'json'),
       env.GATEWAY_KV.get('publishprep:v1', 'json'),
-      env.GATEWAY_KV.get('logs:v1', 'json')
+      env.GATEWAY_KV.get('logs:v1', 'json'),
+      env.GATEWAY_KV.get('watchdog:v1', 'json')
     ]);
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
@@ -210,6 +234,20 @@ export async function hydrateFromKV(env) {
         if (item && typeof item === 'object') debugLogsRing.push(item);
       }
       if (!recentLogs.length) recentLogs.push(...debugLogsRing.slice(0, 25));
+    }
+    if (wdRaw && typeof wdRaw === 'object') {
+      if (wdRaw.watchdog && typeof wdRaw.watchdog === 'object') {
+        watchdogState = {
+          ...watchdogState,
+          ...wdRaw.watchdog,
+          healHistory: Array.isArray(wdRaw.watchdog.healHistory) ? wdRaw.watchdog.healHistory.slice(0, 20) : []
+        };
+      }
+      if (wdRaw.subsystems && typeof wdRaw.subsystems === 'object') {
+        for (const sub of ISOLATABLE_SUBSYSTEMS) {
+          if (wdRaw.subsystems[sub]) subsystemHeartbeats[sub] = { ...subsystemHeartbeats[sub], ...wdRaw.subsystems[sub] };
+        }
+      }
     }
     if (evRaw && typeof evRaw === 'object') {
       evolutionState = {
@@ -1502,6 +1540,154 @@ export function getStatusSnapshot(env) {
     },
     providers
   };
+}
+
+export function beatSubsystem(name, { ok = true, latencyMs = null, error = null } = {}) {
+  const hb = subsystemHeartbeats[name];
+  if (!hb) return null;
+  hb.lastBeatAt = new Date().toISOString();
+  if (latencyMs != null) hb.lastLatencyMs = latencyMs;
+  if (ok) {
+    hb.consecutiveErrors = 0;
+    hb.status = 'healthy';
+    hb.quarantinedUntil = 0;
+    hb.isolatedReason = null;
+    return hb;
+  }
+  hb.consecutiveErrors = (hb.consecutiveErrors || 0) + 1;
+  hb.totalErrors = (hb.totalErrors || 0) + 1;
+  hb.isolatedReason = error ? String(error).slice(0, 140) : 'consecutive_errors';
+  // Core chat_router never locks out users completely; enters degraded resilient mode instead
+  if (name === 'chat_router') {
+    hb.status = hb.consecutiveErrors >= 3 ? 'degraded' : 'healthy';
+  } else if (hb.consecutiveErrors >= 3) {
+    hb.status = 'isolated';
+    hb.quarantinedUntil = Date.now() + 120_000;
+  } else {
+    hb.status = 'degraded';
+  }
+  return hb;
+}
+
+export function isSubsystemIsolated(name) {
+  const hb = subsystemHeartbeats[name];
+  if (!hb || name === 'chat_router') return false;
+  if (hb.status === 'isolated' && hb.quarantinedUntil > Date.now()) return true;
+  if (hb.status === 'isolated' && hb.quarantinedUntil <= Date.now()) {
+    // Half-open recovery
+    hb.status = 'degraded';
+    hb.quarantinedUntil = 0;
+  }
+  return false;
+}
+
+export function getSubsystemsSnapshot() {
+  const out = {};
+  const now = Date.now();
+  for (const [k, v] of Object.entries(subsystemHeartbeats)) {
+    const isolatedActive = v.status === 'isolated' && v.quarantinedUntil > now;
+    out[k] = {
+      ...v,
+      status: v.status === 'isolated' && !isolatedActive ? 'recovering' : v.status,
+      quarantineRemainingSec: isolatedActive ? Math.ceil((v.quarantinedUntil - now) / 1000) : 0
+    };
+  }
+  return out;
+}
+
+export async function forceReviveSubsystem(env, name = 'all') {
+  const targets = name === 'all' ? ISOLATABLE_SUBSYSTEMS : (subsystemHeartbeats[name] ? [name] : []);
+  for (const t of targets) {
+    subsystemHeartbeats[t] = {
+      ...subsystemHeartbeats[t],
+      status: 'healthy',
+      consecutiveErrors: 0,
+      quarantinedUntil: 0,
+      isolatedReason: null,
+      lastBeatAt: new Date().toISOString()
+    };
+  }
+  await persistWatchdogKV(env, true);
+  return getSubsystemsSnapshot();
+}
+
+export function getWatchdogStateSnapshot() {
+  return {
+    ...watchdogState,
+    healHistory: [...(watchdogState.healHistory || [])],
+    subsystems: getSubsystemsSnapshot()
+  };
+}
+
+export async function persistWatchdogKV(env, force = false) {
+  if (!env?.GATEWAY_KV) return;
+  if (!force && Date.now() - lastWatchdogFlushAt < 90_000) return;
+  lastWatchdogFlushAt = Date.now();
+  try {
+    await env.GATEWAY_KV.put('watchdog:v1', JSON.stringify({
+      watchdog: watchdogState,
+      subsystems: subsystemHeartbeats
+    }));
+  } catch {}
+}
+
+export function createPreHealCheckpoint() {
+  watchdogState.preHealCheckpoint = {
+    at: new Date().toISOString(),
+    epoch: evolutionState.epoch || 1,
+    routingMode: serverManagerConfig.routingMode || 'adaptive',
+    totalRequests: telemetry.totalRequests || 0,
+    fail: telemetry.fail || 0,
+    dynamicVerifiedTools: [...evolutionState.dynamicVerifiedTools],
+    quarantinedToolModels: [...evolutionState.quarantinedToolModels]
+  };
+  return watchdogState.preHealCheckpoint;
+}
+
+export async function recordWatchdogHealEvent(env, { diagnosis, actions, research, activatedUpgrade }) {
+  watchdogState.lastHealAt = new Date().toISOString();
+  watchdogState.lastDiagnosis = diagnosis ? String(diagnosis).slice(0, 400) : null;
+  if (research) watchdogState.latestResearch = research;
+  watchdogState.healHistory.unshift({
+    at: watchdogState.lastHealAt,
+    diagnosis: watchdogState.lastDiagnosis,
+    actions: Array.isArray(actions) ? actions.slice(0, 12) : [],
+    activatedUpgrade: activatedUpgrade || null
+  });
+  if (watchdogState.healHistory.length > 20) watchdogState.healHistory.length = 20;
+  await persistWatchdogKV(env, true);
+}
+
+export async function checkAndRollbackWatchdogIfWorse(env) {
+  const cp = watchdogState.preHealCheckpoint;
+  if (!cp) return { rolledBack: false };
+  const deltaReq = (telemetry.totalRequests || 0) - (cp.totalRequests || 0);
+  const deltaFail = (telemetry.fail || 0) - (cp.fail || 0);
+  if (deltaReq < 5) return { rolledBack: false, waitingSamples: true };
+  const deltaFailRate = deltaFail / deltaReq;
+  const baselineRate = cp.totalRequests > 0 ? (cp.fail / cp.totalRequests) : 0;
+  // Auto-rollback if recent error rate exceeds 40% AND jumped > 20% over pre-heal baseline
+  if (deltaFailRate > 0.40 && deltaFailRate - baselineRate > 0.20) {
+    evolutionState.dynamicVerifiedTools = [...(cp.dynamicVerifiedTools || [])];
+    evolutionState.quarantinedToolModels = [...(cp.quarantinedToolModels || [])];
+    serverManagerConfig.routingMode = cp.routingMode || 'adaptive';
+    watchdogState.autoRollbackCount = (watchdogState.autoRollbackCount || 0) + 1;
+    watchdogState.preHealCheckpoint = null;
+    await persistEvolutionKV(env);
+    await persistWatchdogKV(env, true);
+    if (env?.GATEWAY_KV) {
+      await env.GATEWAY_KV.put('manager:v1', JSON.stringify(serverManagerConfig)).catch(() => {});
+    }
+    recordDebugLog({
+      source: 'watchdog',
+      group: 'rollback',
+      level: 'error',
+      status: 500,
+      message: `Auto-rollback #${watchdogState.autoRollbackCount}: error rate spiked to ${Math.round(deltaFailRate * 100)}% after last heal`
+    }, env);
+    return { rolledBack: true, deltaFailRate, autoRollbackCount: watchdogState.autoRollbackCount };
+  }
+  return { rolledBack: false, deltaFailRate };
 }
 
 // PHASE 1: Re-export quota functions for router access

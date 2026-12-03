@@ -54,7 +54,11 @@ import {
   recordDebugLog,
   persistTelemetryAndLogsNow,
   getFilteredDebugLogs,
-  getUnifiedTelemetryReport
+  getUnifiedTelemetryReport,
+  beatSubsystem,
+  isSubsystemIsolated,
+  forceReviveSubsystem,
+  getWatchdogStateSnapshot
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -138,7 +142,8 @@ import {
   applyEvolutionProposalDecision,
   pingRenderHealth,
   tryOffloadToRender,
-  generateAndStorePublishPack
+  generateAndStorePublishPack,
+  runWatchdogSelfHealCycle
 } from './agent.js';
 
 const CORS_HEADERS = {
@@ -526,7 +531,7 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
   if (cacheKeyUrl) {
     const cached = await readEdgeCache(cacheKeyUrl);
     if (cached) {
-      recordTelemetry(env, ctx, { group: forcedGroup || 'assistant', ok: true, cacheHit: true, latencyMs: 1, usage: cached.usage });
+  recordTelemetry(env, ctx, { group: forcedGroup || 'assistant', ok: true, cacheHit: true, latencyMs: 1, usage: cached.usage });
       return jsonResponse(cached, 200, {
         'X-Gateway-Group': forcedGroup || String(body.model || 'assistant'),
         'X-Gateway-Cache': 'HIT',
@@ -544,7 +549,7 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     const semCached = await readSemanticCache(semCacheKey);
     if (semCached) {
       const { _cachedAt, ...cachedData } = semCached;
-      recordTelemetry(env, ctx, { group: forcedGroup || 'assistant', ok: true, cacheHit: true, latencyMs: 1, usage: cachedData.usage });
+  recordTelemetry(env, ctx, { group: forcedGroup || 'assistant', ok: true, cacheHit: true, latencyMs: 1, usage: cachedData.usage });
       return jsonResponse(cachedData, 200, {
         'X-Gateway-Group': forcedGroup || String(body.model || 'assistant'),
         'X-Gateway-Cache': 'SEMANTIC-HIT',
@@ -568,6 +573,7 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     result = await routeChatCompletion({ env, ctx, payload: body, forcedGroup, sessionKey, noRedact });
   }
   if (!result.ok) {
+    beatSubsystem('chat_router', { ok: false, error: result.error });
     recordTelemetry(env, ctx, { group: result.group, ok: false });
     recordAuditLog({
       group: result.group,
@@ -590,6 +596,7 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     }, result.status || 503);
   }
 
+  beatSubsystem('chat_router', { ok: true, latencyMs: result.latencyMs });
   recordTelemetry(env, ctx, {
     group: result.group,
     ok: true,
@@ -666,6 +673,7 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
 
   const result = await routeChatCompletion({ env, ctx, payload: openaiPayload, forcedGroup: finalGroup, sessionKey });
   if (!result.ok) {
+    beatSubsystem('chat_router', { ok: false, error: result.error });
     recordTelemetry(env, ctx, { group: result.group, ok: false });
     return jsonResponse({
       type: 'error',
@@ -677,6 +685,7 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
     }, result.status || 503);
   }
 
+  beatSubsystem('chat_router', { ok: true, latencyMs: result.latencyMs });
   recordTelemetry(env, ctx, {
     group: result.group,
     ok: true,
@@ -737,11 +746,13 @@ async function handleResponses(request, env, ctx) {
 
   const result = await routeChatCompletion({ env, ctx, payload: openaiPayload, forcedGroup: finalGroup, sessionKey, noRedact });
   if (!result.ok) {
+    beatSubsystem('chat_router', { ok: false, error: result.error });
     recordTelemetry(env, ctx, { group: result.group, ok: false });
     return jsonResponse({
       error: { message: result.error, type: 'gateway_upstream_unavailable', param: null, code: 'upstream_unavailable', attempts: result.attempts }
     }, result.status || 503);
   }
+  beatSubsystem('chat_router', { ok: true, latencyMs: result.latencyMs });
   recordTelemetry(env, ctx, { group: result.group, ok: true, cacheHit: false, latencyMs: result.latencyMs, usage: result.json?.usage });
   const metaHeaders = {
     'X-Gateway-Group': result.group,
@@ -786,7 +797,7 @@ async function handleImages(request, env, ctx) {
     size: body.size || '1024x1024'
   });
   if (!result.ok) {
-    recordTelemetry(env, ctx, { group: 'pics', ok: false });
+  recordTelemetry(env, ctx, { group: 'pics', ok: false });
     return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
   }
   recordTelemetry(env, ctx, { group: 'pics', ok: true, latencyMs: result.latencyMs });
@@ -831,7 +842,7 @@ async function handleEmbeddings(request, env, ctx) {
   }
   const result = await routeEmbeddings({ env, input: body.input, model: body.model });
   if (!result.ok) {
-    recordTelemetry(env, ctx, { group: 'embeddings', ok: false });
+  recordTelemetry(env, ctx, { group: 'embeddings', ok: false });
     return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
   }
   recordTelemetry(env, ctx, { group: 'embeddings', ok: true, latencyMs: result.latencyMs });
@@ -857,7 +868,7 @@ async function handleAudioTranscriptions(request, env, ctx) {
   const audioBytes = new Uint8Array(await file.arrayBuffer());
   const result = await routeAudioTranscription({ env, formData, audioBytes });
   if (!result.ok) {
-    recordTelemetry(env, ctx, { group: 'audio', ok: false });
+  recordTelemetry(env, ctx, { group: 'audio', ok: false });
     return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
   }
   recordTelemetry(env, ctx, { group: 'audio', ok: true, latencyMs: result.latencyMs });
@@ -881,7 +892,7 @@ async function handleTTS(request, env, ctx) {
   }
   const result = await routeTTS({ env, input: body.input, voice: body.voice || 'autumn' });
   if (!result.ok) {
-    recordTelemetry(env, ctx, { group: 'tts', ok: false });
+  recordTelemetry(env, ctx, { group: 'tts', ok: false });
     return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
   }
   recordTelemetry(env, ctx, { group: 'tts', ok: true, latencyMs: result.latencyMs });
@@ -919,7 +930,7 @@ async function handleStructured(request, env, ctx) {
     schema: body.schema || null
   });
   if (!result.ok) {
-    recordTelemetry(env, ctx, { group: 'structured', ok: false });
+  recordTelemetry(env, ctx, { group: 'structured', ok: false });
     return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
   }
   recordTelemetry(env, ctx, { group: 'structured', ok: true, latencyMs: result.latencyMs, usage: result.json?.usage });
@@ -975,7 +986,7 @@ async function handleVisionOCR(request, env, ctx) {
   });
 
   if (!result.ok) {
-    recordTelemetry(env, ctx, { group: 'vision_ocr', ok: false });
+  recordTelemetry(env, ctx, { group: 'vision_ocr', ok: false });
     return jsonResponse({ error: { message: result.error, attempts: result.attempts } }, result.status || 503);
   }
   recordTelemetry(env, ctx, { group: 'vision_ocr', ok: true, latencyMs: result.latencyMs, usage: result.json?.usage });
@@ -1031,6 +1042,7 @@ async function executeScheduleItem({ env, ctx, sched }) {
   }
 
   await markScheduleRun(env, sched.id, out);
+  beatSubsystem('cron_scheduler', { ok: out.ok, error: out.ok ? null : out.summary });
   recordDebugLog({
     source: 'cron',
     group: sched.taskType,
@@ -1249,10 +1261,12 @@ async function processTelegramUpdate({ env, ctx, update }) {
       sessionKey: `tg:${chatId}`
     });
     if (!agRes.ok) {
+      beatSubsystem('telegram_bot', { ok: false, error: agRes.error });
       recordDebugLog({ source: 'telegram', group: 'agent', ok: false, status: 502, message: agRes.error }, env);
       await tgSendLongMessage(token, chatId, `Error: ${agRes.error}`, msg.message_id);
       return;
     }
+    beatSubsystem('telegram_bot', { ok: true });
     recordDebugLog({ source: 'telegram', group: 'agent', provider: agRes.provider, model: agRes.model, ok: true, message: `Telegram agent reply (${agRes.steps || 1} steps)` }, env);
     reply = agRes.reply || '(done)';
     footer = `\n\n[${agRes.provider}/${agRes.model}${agRes.toolTrace?.length ? ` · ${agRes.toolTrace.length} tool(s)` : ''}]`;
@@ -1271,10 +1285,12 @@ async function processTelegramUpdate({ env, ctx, update }) {
       sessionKey: `tg:${chatId}`
     });
     if (!res.ok) {
+      beatSubsystem('telegram_bot', { ok: false, error: res.error });
       recordDebugLog({ source: 'telegram', group: sess.model, ok: false, status: res.status || 502, message: res.error }, env);
       await tgSendLongMessage(token, chatId, `Error: ${res.error}`, msg.message_id);
       return;
     }
+    beatSubsystem('telegram_bot', { ok: true, latencyMs: res.latencyMs });
     reply = res.json?.choices?.[0]?.message?.content || '(empty reply)';
     footer = `\n\n[${res.provider}/${res.model} · ${res.latencyMs}ms]`;
   }
@@ -1944,6 +1960,31 @@ export default {
           render: renderReload
         });
       }
+      if (request.method === 'GET' && path === '/v1/admin/watchdog') {
+        return jsonResponse({ ok: true, watchdog: getWatchdogStateSnapshot() });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/watchdog/run') {
+        let body = {};
+        try { body = await request.json(); } catch {}
+        const res = await runWatchdogSelfHealCycle({
+          env,
+          ctx,
+          trigger: body?.trigger || 'manual',
+          withAi: body?.withAi !== false,
+          withResearch: Boolean(body?.withResearch)
+        });
+        return jsonResponse(res);
+      }
+      if (request.method === 'POST' && path === '/v1/admin/watchdog/revive') {
+        let body = {};
+        try { body = await request.json(); } catch {}
+        if (body?.rollback) {
+          const rb = await rollbackEvolution(env);
+          return jsonResponse({ ok: true, action: 'rollback', rollback: rb, watchdog: getWatchdogStateSnapshot() });
+        }
+        const subs = await forceReviveSubsystem(env, body?.subsystem || 'all');
+        return jsonResponse({ ok: true, action: 'revived', subsystems: subs });
+      }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.
       if (request.method === 'GET' && path === '/v1/admin/backup') {
@@ -2104,7 +2145,7 @@ export default {
           vars: body.vars || {},
           sessionKey: computeSessionKey(request, body, 'pipeline')
         });
-        recordTelemetry(env, ctx, { group: 'pipeline', ok: res.ok, latencyMs: res.durationMs || 0 });
+    recordTelemetry(env, ctx, { group: 'pipeline', ok: res.ok, latencyMs: res.durationMs || 0 });
         return jsonResponse(res, res.ok ? 200 : (res.status || 503));
       }
       const pipeRunMatch = path.match(/^\/v1\/pipelines\/([a-zA-Z0-9_-]+)\/run$/);
@@ -2134,7 +2175,7 @@ export default {
           vars: body?.vars || {},
           sessionKey: computeSessionKey(request, body, `pipe:${pipeRunMatch[1]}`)
         });
-        recordTelemetry(env, ctx, { group: 'pipeline', ok: res.ok, latencyMs: res.durationMs || 0 });
+    recordTelemetry(env, ctx, { group: 'pipeline', ok: res.ok, latencyMs: res.durationMs || 0 });
         return jsonResponse(res, res.ok ? 200 : (res.status || 503));
       }
       const pipeIdMatch = path.match(/^\/v1\/pipelines\/([a-zA-Z0-9_-]+)$/);
@@ -2188,6 +2229,10 @@ export default {
           return jsonResponse({ ...off.json, offloadedTo: 'render' }, off.status, { 'X-Gateway-Executor': 'render' });
         }
       }
+      if (isSubsystemIsolated('agent_tools')) {
+        return jsonResponse({ error: { message: 'Agent subsystem temporarily isolated by Watchdog heartbeat guard', code: 'subsystem_isolated' } }, 503);
+      }
+      const agentT0 = Date.now();
       const res = await runGatewayAgentLoop({
         env,
         ctx,
@@ -2198,11 +2243,12 @@ export default {
         maxSteps: reqSteps,
         sessionKey: computeSessionKey(request, body, grp)
       });
+      beatSubsystem('agent_tools', { ok: res.ok, latencyMs: Date.now() - agentT0, error: res.error });
       if (!res.ok) {
         recordTelemetry(env, ctx, { group: 'agent_run', ok: false });
         return jsonResponse({ error: { message: res.error, toolTrace: res.toolTrace, attempts: res.attempts } }, res.status || 503);
       }
-      recordTelemetry(env, ctx, { group: 'agent_run', ok: true, latencyMs: res.json?.usage ? 1 : 0, usage: res.json?.usage });
+      recordTelemetry(env, ctx, { group: 'agent_run', ok: true, latencyMs: Date.now() - agentT0, usage: res.json?.usage });
       recordAuditLog({ group: 'agent_run', provider: res.provider, model: res.model, status: 200, ok: true });
       return jsonResponse({
         ok: true,
@@ -2300,8 +2346,10 @@ export default {
 
     if (request.method === 'POST' && path === '/mcp') {
       if (!isEndpointEnabled('mcp')) return jsonResponse({ error: { message: 'MCP endpoint disabled by Server Manager', code: 'endpoint_disabled' } }, 503);
+      if (isSubsystemIsolated('mcp_hub')) return jsonResponse({ error: { message: 'MCP subsystem temporarily isolated by Watchdog heartbeat guard', code: 'subsystem_isolated' } }, 503);
       const mcpRoute = opts => (opts.payload?.race ? routeParallelRace(opts) : routeChatCompletion(opts));
       const mcpOut = await handleMCPRequest(request, env, ctx, authCtx, mcpRoute);
+      beatSubsystem('mcp_hub', { ok: !mcpOut?.error, error: mcpOut?.error?.message || null });
       if (mcpOut?.notification) {
         return new Response(null, { status: 202, headers: CORS_HEADERS });
       }
@@ -2321,16 +2369,22 @@ export default {
       // 1. Keep Render companion warm within 750h/mo single-service budget
       const mgr = getServerManagerConfig();
       if (mgr.renderBridge?.keepWarm !== false) {
-        await pingRenderHealth({ env }).catch(() => {});
+        const ping = await pingRenderHealth({ env }).catch(() => ({ ok: false }));
+        beatSubsystem('render_bridge', { ok: Boolean(ping?.ok), latencyMs: ping?.latencyMs ?? null, error: ping?.error || null });
       }
-      // 2. Sync dynamic catalog + run self-evolution cycle
+      // 2. Sync dynamic catalog + run Watchdog Self-Heal + 6h arXiv/GitHub Research Evolve
       await syncDynamicCatalog(env, ctx);
-      const evo = await runServerEvolutionCycle(env);
-      if (evo?.summary && (evo.summary.promoted.length > 0 || evo.summary.quarantined.length > 0)) {
-        await sendAlertNow('Gateway Evolution Digest', evo.summary).catch(() => {});
-      }
+      const nowUtc = new Date();
+      const isResearchWindow = nowUtc.getUTCHours() % 6 === 0 && nowUtc.getUTCMinutes() < 12;
+      await runWatchdogSelfHealCycle({
+        env,
+        ctx,
+        trigger: isResearchWindow ? 'cron_research' : 'cron_heartbeat',
+        withAi: true,
+        withResearch: isResearchWindow
+      }).catch(() => {});
       // 3. Execute due durable KV cron schedules (delegating heavy jobs to Render or running on Edge)
-      const due = getDueSchedules(new Date());
+      const due = getDueSchedules(nowUtc);
       for (const sched of due.slice(0, 5)) {
         await executeScheduleItem({ env, ctx, sched }).catch(() => {});
       }

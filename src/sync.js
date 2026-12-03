@@ -357,3 +357,76 @@ export async function hydrateCatalogFromCache() {
     }
   } catch {}
 }
+
+function decodeXmlEntities(s) {
+  return String(s || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export async function fetchExternalResearchChannel() {
+  const arxivPapers = [];
+  const githubUpdates = [];
+
+  // 1. arXiv cs.AI + cs.CL latest agent/routing/LLM papers
+  try {
+    const arxivUrl =
+      'https://export.arxiv.org/api/query?search_query=cat:cs.AI+OR+cat:cs.CL&sortBy=submittedDate&sortOrder=descending&max_results=4';
+    const r = await fetch(arxivUrl, {
+      headers: { 'User-Agent': 'Sentient-Gateway-Watchdog/1.0' },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (r.ok) {
+      const xml = await r.text();
+      const entries = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+      for (const e of entries.slice(0, 4)) {
+        const title = decodeXmlEntities((e.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '');
+        const summary = decodeXmlEntities((e.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || '').slice(0, 260);
+        const link = decodeXmlEntities((e.match(/<id>([\s\S]*?)<\/id>/) || [])[1] || '');
+        const published = decodeXmlEntities((e.match(/<published>([\s\S]*?)<\/published>/) || [])[1] || '');
+        if (title) arxivPapers.push({ title, summary, link, published: published.slice(0, 10) });
+      }
+    }
+  } catch {}
+
+  // 2. GitHub tracking channel (sentient-gateway commits + MCP servers + free LLM tracker)
+  const ghTargets = [
+    { repo: 'modelcontextprotocol/servers', kind: 'commits' },
+    { repo: 'cheahjs/free-llm-api-resources', kind: 'commits' }
+  ];
+  await Promise.all(ghTargets.map(async tgt => {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${tgt.repo}/commits?per_page=2`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Sentient-Gateway-Watchdog/1.0'
+        },
+        signal: AbortSignal.timeout(5000)
+      });
+      if (r.ok) {
+        const arr = await r.json();
+        for (const c of (Array.isArray(arr) ? arr.slice(0, 2) : [])) {
+          githubUpdates.push({
+            repo: tgt.repo,
+            sha: String(c?.sha || '').slice(0, 7),
+            message: String(c?.commit?.message || '').split('\n')[0].slice(0, 140),
+            date: String(c?.commit?.author?.date || '').slice(0, 10),
+            url: c?.html_url || `https://github.com/${tgt.repo}`
+          });
+        }
+      }
+    } catch {}
+  }));
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    arxivPapers,
+    githubUpdates
+  };
+}

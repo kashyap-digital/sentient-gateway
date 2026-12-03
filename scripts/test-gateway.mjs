@@ -1235,6 +1235,45 @@ async function run() {
     console.log(`✓ Unified Telemetry, Debug Logs & Sync/All [reqs=${telJ.telemetry.totalRequests}, success=${telJ.telemetry.successRate}%, evo=v${syncAllJ.evolution.epoch}]`);
   }
 
+  // 45. Isolated Subsystems Heartbeat + Watcher AI Self-Heal + arXiv/GitHub Auto-Evolve
+  {
+    const wdStateRes = await api('/v1/admin/watchdog');
+    assert.equal(wdStateRes.status, 200);
+    const wdStateJ = await wdStateRes.json();
+    assert.equal(wdStateJ.ok, true);
+    assert.ok(wdStateJ.watchdog?.subsystems?.chat_router, 'Missing chat_router heartbeat');
+    assert.ok(wdStateJ.watchdog?.subsystems?.mcp_hub, 'Missing mcp_hub heartbeat');
+    assert.equal(wdStateJ.watchdog?.autopilot, true, 'Expected autopilot=true');
+
+    let createdUpgradeId = null;
+    try {
+      const wdRunRes = await api('/v1/admin/watchdog/run', {
+        method: 'POST',
+        body: { trigger: 'ci', withAi: true, withResearch: true }
+      });
+      assert.equal(wdRunRes.status, 200);
+      const wdRunJ = await wdRunRes.json();
+      assert.equal(wdRunJ.ok, true);
+      assert.ok(Array.isArray(wdRunJ.actions), 'Expected actions array from watchdog run');
+      assert.ok(wdRunJ.research && Array.isArray(wdRunJ.research.arxivPapers) && Array.isArray(wdRunJ.research.githubUpdates), 'Expected arXiv & GitHub research digest');
+      createdUpgradeId = wdRunJ.activatedUpgrade?.id || null;
+
+      const revRes = await api('/v1/admin/watchdog/revive', {
+        method: 'POST',
+        body: { subsystem: 'all' }
+      });
+      assert.equal(revRes.status, 200);
+      const revJ = await revRes.json();
+      assert.equal(revJ.ok, true);
+
+      console.log(`✓ Watchdog Heartbeats + Self-Heal + Research [arxiv=${wdRunJ.research.arxivPapers.length}, gh=${wdRunJ.research.githubUpdates.length}, actions=${wdRunJ.actions.length}]`);
+    } finally {
+      if (createdUpgradeId) {
+        await api(`/v1/skills/${encodeURIComponent(createdUpgradeId)}`, { method: 'DELETE' }).catch(() => {});
+      }
+    }
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

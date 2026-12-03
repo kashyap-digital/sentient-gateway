@@ -552,11 +552,15 @@ export function renderDashboardHTML(initialTab = 'chat') {
     <div id="leaderboard" class="sub" style="margin:0 0 10px"></div>
     <div class="row" style="margin-bottom:8px">
       <select id="dbgLevel" style="width:auto" onchange="loadDebugLogsUI()"><option value="all">All Levels</option><option value="error">Errors</option><option value="warn">Warnings</option><option value="info">Info</option></select>
-      <select id="dbgSource" style="width:auto" onchange="loadDebugLogsUI()"><option value="all">All Sources</option><option value="edge">Edge</option><option value="render">Render</option><option value="cron">Cron</option><option value="telegram">Telegram</option><option value="sync">Sync</option></select>
+      <select id="dbgSource" style="width:auto" onchange="loadDebugLogsUI()"><option value="all">All Sources</option><option value="edge">Edge</option><option value="render">Render</option><option value="cron">Cron</option><option value="telegram">Telegram</option><option value="sync">Sync</option><option value="watchdog">Watchdog</option></select>
       <button onclick="syncAllStackUI()">🔄 Sync Full Stack</button>
+      <button onclick="runWatchdogUI()">🛡 Watcher AI Heal + Evolve</button>
+      <button class="sec" onclick="reviveSubsystemsUI('all')">♻ Revive Subsystems</button>
+      <button class="sec" onclick="rollbackWatchdogUI()">↩ Rollback</button>
       <button class="sec" onclick="loadDebugLogsUI()">Refresh Logs</button>
       <button class="sec" onclick="flushLogsUI()">Flush Logs</button>
     </div>
+    <div id="watchdogInfo" class="sub" style="margin:6px 0 8px">Watchdog heartbeats waiting for connection...</div>
     <pre id="dbgLogsOut">Connect to stream merged Edge + Render + Cron + Telegram logs.</pre>
   </div>
 
@@ -670,6 +674,7 @@ async function refreshAll() {
     loadEvolutionUI();
     loadRenderAndSchedulesUI();
     loadDebugLogsUI();
+    loadWatchdogUI();
   } catch (e) {
     $('connMsg').textContent = 'Error: ' + e.message;
   }
@@ -1251,6 +1256,52 @@ async function syncAllStackUI() {
 async function flushLogsUI() {
   await fetch('/v1/admin/logs', { method: 'DELETE', headers: headers() });
   loadDebugLogsUI();
+}
+
+async function loadWatchdogUI() {
+  try {
+    const r = await fetch('/v1/admin/watchdog', { headers: headers() });
+    if (!r.ok) return;
+    const j = await r.json();
+    const w = j.watchdog || {};
+    const subs = Object.entries(w.subsystems || {}).map(function (kv) {
+      const k = kv[0], v = kv[1] || {};
+      const icon = v.status === 'healthy' ? '🟢' : (v.status === 'isolated' ? '🔴' : '🟡');
+      return icon + ' ' + k + ':' + (v.status || 'healthy') + (v.consecutiveErrors ? '(' + v.consecutiveErrors + ' err)' : '');
+    }).join(' · ');
+    const resCount = (w.latestResearch?.arxivPapers?.length || 0) + ' arXiv / ' + (w.latestResearch?.githubUpdates?.length || 0) + ' GitHub';
+    $('watchdogInfo').textContent =
+      'Heartbeats: ' + (subs || '-') +
+      ' | Autopilot: ' + (w.autopilot ? 'ON' : 'OFF') +
+      ' | Rollbacks: ' + (w.autoRollbackCount || 0) +
+      ' | Research: ' + resCount +
+      (w.lastDiagnosis ? ' | Last: ' + w.lastDiagnosis : '');
+  } catch {}
+}
+
+async function runWatchdogUI() {
+  $('dbgLogsOut').textContent = 'Running Watcher AI Self-Heal + arXiv/GitHub Research Scan...';
+  const r = await fetch('/v1/admin/watchdog/run', {
+    method: 'POST',
+    headers: headers(),
+    body: JSON.stringify({ trigger: 'dashboard', withAi: true, withResearch: true })
+  });
+  const j = await r.json();
+  showToast(j.ok ? ('🛡 Watchdog: ' + ((j.actions || []).length || 0) + ' action(s)') : 'Watchdog finished with warning');
+  await refreshAll();
+}
+
+async function reviveSubsystemsUI(sub) {
+  await fetch('/v1/admin/watchdog/revive', { method: 'POST', headers: headers(), body: JSON.stringify({ subsystem: sub || 'all' }) });
+  showToast('♻ Subsystems revived');
+  await loadWatchdogUI();
+}
+
+async function rollbackWatchdogUI() {
+  const r = await fetch('/v1/admin/watchdog/revive', { method: 'POST', headers: headers(), body: JSON.stringify({ rollback: true }) });
+  const j = await r.json();
+  showToast(j.rolledBack ? '↩ Rolled back to pre-heal checkpoint' : 'No rollback checkpoint needed');
+  await refreshAll();
 }
 
 // === Modern AI Chatbot WebApp Engine (Streaming SSE, Agentic/Web, Attachments, Mic, TTS) ===

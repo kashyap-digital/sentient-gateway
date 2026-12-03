@@ -176,7 +176,7 @@ export function renderDashboardHTML(initialTab = 'chat') {
         <button class="sec" style="flex:1;margin:0;padding:6px;font-size:0.76rem" onclick="quickPrompt('Fetch and summarize https://news.ycombinator.com', true)">🌐 Browse</button>
         <button class="sec" style="flex:1;margin:0;padding:6px;font-size:0.76rem" onclick="switchTab('studio');$('pubChNum')?.focus()">📚 Publish</button>
       </div>
-      <a href="https://sentient-web.pages.dev" target="_blank" rel="noopener noreferrer" style="display:block;margin-top:7px;text-decoration:none"><button class="sec" style="width:100%;margin:0;padding:6px;font-size:0.76rem">🚀 Open NextChat WebApp</button></a>
+      <a href="https://sentient-web.pages.dev" target="_blank" rel="noopener noreferrer" style="display:block;margin-top:7px;text-decoration:none"><button class="sec" style="width:100%;margin:0;padding:6px;font-size:0.76rem">✨ Open Sentient WebApp</button></a>
       <div id="sbConn" style="margin-top:8px">Token: checking...</div>
     </div>
   </aside>
@@ -1371,7 +1371,7 @@ function renderMessages() {
   const c = currentChat();
   const box = $('chatMsgs');
   if (!c.messages.length) {
-    box.innerHTML = '<div class="msg-row assistant"><div class="bubble">Hiii~ I\\'m <b>Jarvis ✿</b> running on your Cloudflare + Render Hybrid Gateway.<br><small style="color:var(--muted)">Adaptive across PC, tablet &amp; phone. Switch 5 themes above, toggle 🤖 Agentic Web Tools, attach images/code files, or launch <a href="https://sentient-web.pages.dev" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">NextChat WebApp</a>!</small>' +
+    box.innerHTML = '<div class="msg-row assistant"><div class="bubble">Hiii~ I\\'m <b>Jarvis ✿</b> running on your Cloudflare + Render Hybrid Gateway.<br><small style="color:var(--muted)">Adaptive across PC, tablet &amp; phone. Switch 5 themes above, toggle 🤖 Agentic Web Tools, attach images/code files, or launch <a href="https://sentient-web.pages.dev" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">Sentient WebApp</a>!</small>' +
       '<div class="welcome-grid">' +
       '<button class="welcome-chip" onclick="quickPrompt(\\'Fetch and summarize https://news.ycombinator.com\\', true)">🌐 Browse &amp; Summarize Web</button>' +
       '<button class="welcome-chip" onclick="quickPrompt(\\'List active gateway cron schedules and status\\', true)">⏰ Check Cron Schedules</button>' +

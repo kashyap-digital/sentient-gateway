@@ -60,7 +60,12 @@ import {
   forceReviveSubsystem,
   getWatchdogStateSnapshot,
   markCodingTraffic,
-  isCodingLaneHot
+  isCodingLaneHot,
+  getSoulPolicyConfig,
+  saveSoulPolicyConfig,
+  getSoulPlan,
+  listSoulPlans,
+  listSoulAuditEvents
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -154,7 +159,11 @@ import {
   pingRenderHealth,
   tryOffloadToRender,
   generateAndStorePublishPack,
-  runWatchdogSelfHealCycle
+  runWatchdogSelfHealCycle,
+  planSoulWorkflow,
+  runSoulPlanExecution,
+  decideSoulPlanApproval,
+  cancelSoulPlan
 } from './agent.js';
 
 const CORS_HEADERS = {
@@ -2305,6 +2314,82 @@ export default {
           return jsonResponse({ ok: deleted }, deleted ? 200 : 404);
         }
       }
+    }
+
+    // Phase 3: SOUL Agentic DAG Execution Engine & Permission Framework
+    if (path === '/v1/soul/policies') {
+      if (request.method === 'GET') {
+        return jsonResponse({ ok: true, policies: getSoulPolicyConfig() });
+      }
+      if (request.method === 'POST') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+        let body = {};
+        try { body = await request.json(); } catch {}
+        const policies = await saveSoulPolicyConfig(env, body);
+        return jsonResponse({ ok: true, policies });
+      }
+    }
+    if (request.method === 'GET' && path === '/v1/soul/runs') {
+      const runs = await listSoulPlans(env, 25);
+      const audit = await listSoulAuditEvents(env, 30);
+      const pendingApprovals = runs.filter(r => r.status === 'awaiting_approval').length;
+      return jsonResponse({ ok: true, runs, pendingApprovals, audit, d1Bound: Boolean(env?.SOUL_DB) });
+    }
+    if (request.method === 'POST' && (path === '/v1/soul/plan' || path === '/v1/soul/execute')) {
+      if (isSubsystemIsolated('agent_tools')) {
+        return jsonResponse({ error: { message: 'Agent subsystem temporarily isolated by Watchdog', code: 'subsystem_isolated' } }, 503);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      try {
+        const plan = await planSoulWorkflow({
+          env,
+          ctx,
+          goal: body.goal || body.prompt,
+          context: body.context || '',
+          skillId: body.skill || body.skillId || null,
+          useMcps: body.use_mcps ?? body.useMcps ?? null,
+          explicitSteps: Array.isArray(body.steps) ? body.steps : null
+        });
+        const shouldExecute = path === '/v1/soul/execute' && body.executeNow !== false;
+        const resultPlan = shouldExecute
+          ? await runSoulPlanExecution({ env, ctx, planId: plan.id })
+          : plan;
+        beatSubsystem('agent_tools', { ok: resultPlan.status !== 'failed' });
+        return jsonResponse({ ok: true, plan: resultPlan });
+      } catch (err) {
+        beatSubsystem('agent_tools', { ok: false, error: err?.message });
+        return jsonResponse({ error: { message: err?.message || 'SOUL planning failed' } }, 400);
+      }
+    }
+    const soulRunMatch = path.match(/^\/v1\/soul\/runs\/([a-zA-Z0-9_-]+)$/);
+    if (request.method === 'GET' && soulRunMatch) {
+      const plan = await getSoulPlan(env, soulRunMatch[1]);
+      return plan ? jsonResponse({ ok: true, plan }) : jsonResponse({ error: { message: 'Plan not found' } }, 404);
+    }
+    const soulAppMatch = path.match(/^\/v1\/soul\/runs\/([a-zA-Z0-9_-]+)\/approve$/);
+    if (request.method === 'POST' && soulAppMatch) {
+      if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+      let body = {};
+      try { body = await request.json(); } catch {}
+      try {
+        const plan = await decideSoulPlanApproval({
+          env,
+          ctx,
+          planId: soulAppMatch[1],
+          stepId: body.stepId || null,
+          decision: body.decision === 'deny' ? 'deny' : 'approve',
+          editedArgs: body.editedArgs || null
+        });
+        return jsonResponse({ ok: true, plan });
+      } catch (err) {
+        return jsonResponse({ error: { message: err?.message || 'Approval failed' } }, 400);
+      }
+    }
+    const soulCanMatch = path.match(/^\/v1\/soul\/runs\/([a-zA-Z0-9_-]+)\/cancel$/);
+    if (request.method === 'POST' && soulCanMatch) {
+      const plan = await cancelSoulPlan({ env, planId: soulCanMatch[1] });
+      return plan ? jsonResponse({ ok: true, plan }) : jsonResponse({ error: { message: 'Plan not found' } }, 404);
     }
 
     if (request.method === 'POST' && path === '/v1/agent/run') {

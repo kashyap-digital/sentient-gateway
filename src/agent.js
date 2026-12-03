@@ -32,7 +32,11 @@ import {
   recordWatchdogHealEvent,
   checkAndRollbackWatchdogIfWorse,
   recordDebugLog,
-  beatSubsystem
+  beatSubsystem,
+  getSoulPolicyConfig,
+  saveSoulPlan,
+  getSoulPlan,
+  recordSoulAuditEvent
 } from './state.js';
 import { fetchExternalResearchChannel } from './sync.js';
 import { sendAlertNow } from './alerts.js';
@@ -1314,4 +1318,438 @@ export async function runWatchdogSelfHealCycle({
     subsystems: getSubsystemsSnapshot(),
     durationMs: Date.now() - t0
   };
+}
+
+// === Phase 3: SOUL Agentic DAG Execution Engine & Level 1/2/3 Permission Gate ===
+
+const BUILTIN_TOOL_RISK = {
+  gateway_status: 1,
+  web_fetch: 1,
+  gateway_list_schedules: 1,
+  llm_reason: 1,
+  generate_image: 2,
+  gateway_run_pipeline_step: 2
+};
+
+function classifySoulRiskLevel(toolName, hintLevel, remoteToolMap, policyCfg, skill) {
+  const override = policyCfg?.toolOverrides?.[toolName];
+  if (override === 'deny') return { level: 3, deniedByPolicy: true, reason: 'Blocked by tool policy override' };
+  if (override === 1 || override === 2 || override === 3) {
+    return { level: override, deniedByPolicy: false };
+  }
+  let base = Number(hintLevel || 0);
+  if (![1, 2, 3].includes(base)) {
+    if (BUILTIN_TOOL_RISK[toolName]) base = BUILTIN_TOOL_RISK[toolName];
+    else if (remoteToolMap.has(toolName)) {
+      const r = remoteToolMap.get(toolName).riskLevel;
+      base = r === 'consequential' ? 3 : (r === 'reversible' ? 2 : 1);
+    } else if (/\b(delete|remove|drop|send|email|transfer|pay|purchase|exec|shell|settings|wipe)\b/i.test(String(toolName || ''))) {
+      base = 3;
+    } else {
+      base = 1;
+    }
+  }
+  const skillCap = policyCfg?.skillCaps?.[skill?.id];
+  if (skillCap && base > skillCap) {
+    return { level: base, deniedByPolicy: true, reason: `Exceeds skill cap (${skillCap})` };
+  }
+  return { level: base, deniedByPolicy: false };
+}
+
+function verifyToolEvidence(step, rawOutput) {
+  const txt = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput ?? '');
+  if (!txt || !txt.trim()) {
+    return { verified: false, error: 'Empty execution output (no completion evidence)' };
+  }
+  try {
+    const parsed = JSON.parse(txt);
+    if (parsed && typeof parsed === 'object' && parsed.error && !parsed.ok) {
+      return { verified: false, error: String(parsed.error) };
+    }
+  } catch {}
+  return { verified: true, evidence: txt.slice(0, 600) };
+}
+
+export async function planSoulWorkflow({
+  env,
+  ctx,
+  goal,
+  context = '',
+  skillId = null,
+  useMcps = null,
+  explicitSteps = null
+}) {
+  const cleanGoal = String(goal || '').trim();
+  if (!cleanGoal) throw new Error('goal is required');
+
+  const skill = getSkill(skillId);
+  const policyCfg = getSoulPolicyConfig();
+  const effectiveMcps = Array.isArray(useMcps) ? useMcps : (skill?.requiredMcps?.length ? skill.requiredMcps : null);
+  const remoteTools = (Array.isArray(effectiveMcps) && effectiveMcps.length === 0)
+    ? []
+    : await discoverRemoteMcpTools(effectiveMcps, env);
+
+  const remoteToolMap = new Map();
+  for (const rt of remoteTools) remoteToolMap.set(rt.namespacedName, rt);
+
+  let rawSteps = Array.isArray(explicitSteps) && explicitSteps.length ? explicitSteps : null;
+  let title = cleanGoal.slice(0, 72);
+
+  if (!rawSteps) {
+    const availableTools = [
+      ...BUILTIN_AGENT_TOOLS.map(t => ({ name: t.function.name, desc: t.function.description })),
+      ...remoteTools.map(t => ({ name: t.namespacedName, desc: t.description })),
+      { name: 'llm_reason', desc: 'Synthesize, analyze, or draft output using context and prior step evidence.' }
+    ];
+    const planSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              kind: { type: 'string', enum: ['tool_call', 'llm_reason'] },
+              toolName: { type: 'string' },
+              args: { type: 'object' },
+              dependsOn: { type: 'array', items: { type: 'string' } },
+              condition: { type: 'string', enum: ['always', 'on_previous_success'] },
+              riskLevel: { type: 'integer', enum: [1, 2, 3] },
+              reason: { type: 'string' }
+            },
+            required: ['id', 'title', 'kind', 'toolName', 'dependsOn']
+          }
+        }
+      },
+      required: ['title', 'steps']
+    };
+
+    const sysPrompt =
+      'You are SOUL Agentic Planner. Convert the owner goal into a minimal, safe DAG of 1 to 5 steps.\n' +
+      'Prefer read-only discovery before writes. Put independent read steps with dependsOn=[] so they run in parallel.\n' +
+      'Mark external sends/deletes/transfers/settings mutations as riskLevel=3. Always end multi-step lookups with llm_reason synthesizing verified evidence.\n' +
+      (skill ? `Active skill (${skill.id}): ${compileSkillSystemPrompt(skill).slice(0, 1000)}\n` : '') +
+      `Available tools: ${JSON.stringify(availableTools)}`;
+
+    const aiRes = await executeStructuredJson({
+      env,
+      ctx,
+      forcedGroup: skill?.group || 'agent',
+      schema: planSchema,
+      payload: {
+        model: skill?.group || 'agent',
+        max_tokens: 900,
+        temperature: 0.1,
+        messages: [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: context ? `Goal: ${cleanGoal}\n\nContext:\n${String(context).slice(0, 2000)}` : cleanGoal }
+        ]
+      }
+    }).catch(() => ({ ok: false }));
+
+    if (aiRes.ok && aiRes.json?.choices?.[0]?.message?.content) {
+      try {
+        const parsed = JSON.parse(aiRes.json.choices[0].message.content);
+        if (parsed.title) title = String(parsed.title).slice(0, 80);
+        if (Array.isArray(parsed.steps) && parsed.steps.length) rawSteps = parsed.steps;
+      } catch {}
+    }
+  }
+
+  if (!rawSteps || !rawSteps.length) {
+    rawSteps = [{
+      id: 'step_1',
+      title: 'Analyze & execute goal safely',
+      kind: 'llm_reason',
+      toolName: 'llm_reason',
+      args: { prompt: cleanGoal },
+      dependsOn: [],
+      condition: 'always',
+      riskLevel: 1
+    }];
+  }
+
+  const maxSteps = Math.min(policyCfg.maxStepsPerPlan || 8, 12);
+  const steps = rawSteps.slice(0, maxSteps).map((s, idx) => {
+    const id = String(s.id || `step_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const toolName = String(s.toolName || (s.kind === 'llm_reason' ? 'llm_reason' : 'gateway_status'));
+    const kind = s.kind === 'llm_reason' || toolName === 'llm_reason' ? 'llm_reason' : 'tool_call';
+    const risk = classifySoulRiskLevel(toolName, s.riskLevel, remoteToolMap, policyCfg, skill);
+    return {
+      id,
+      title: String(s.title || toolName).slice(0, 120),
+      kind,
+      toolName,
+      args: s.args && typeof s.args === 'object' ? s.args : {},
+      dependsOn: Array.isArray(s.dependsOn) ? s.dependsOn.map(String) : [],
+      condition: s.condition === 'on_previous_success' ? 'on_previous_success' : 'always',
+      riskLevel: risk.level,
+      deniedByPolicy: risk.deniedByPolicy,
+      policyReason: risk.reason || s.reason || null,
+      maxRetries: Number.isInteger(s.maxRetries) ? Math.min(2, Math.max(0, s.maxRetries)) : 1,
+      attempts: 0,
+      status: risk.deniedByPolicy ? 'denied' : 'pending',
+      approvalStatus: risk.level >= 3 ? 'pending' : 'auto',
+      evidence: null,
+      error: risk.deniedByPolicy ? (risk.reason || 'Denied by policy') : null,
+      durationMs: null
+    };
+  });
+
+  const plan = {
+    id: `plan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    title,
+    goal: cleanGoal,
+    context: String(context || '').slice(0, 2000),
+    skillId: skill?.id || null,
+    useMcps: effectiveMcps,
+    status: 'planned',
+    steps,
+    summary: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+
+  await saveSoulPlan(env, plan);
+  await recordSoulAuditEvent(env, {
+    planId: plan.id,
+    actor: 'soul_planner',
+    action: 'plan_created',
+    riskLevel: Math.max(...steps.map(s => s.riskLevel), 1),
+    ok: true,
+    evidence: `${steps.length} step(s) planned for: ${title}`
+  });
+  return plan;
+}
+
+async function executeSingleSoulStep({ env, ctx, plan, step, remoteToolMap }) {
+  const started = Date.now();
+  const maxAttempts = 1 + (step.maxRetries || 0);
+  const completedEvidence = plan.steps
+    .filter(s => s.status === 'verified' && s.evidence)
+    .map(s => `[${s.id} ${s.title}]: ${s.evidence}`)
+    .join('\n');
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    step.attempts = attempt;
+    try {
+      let rawOut;
+      if (step.kind === 'llm_reason' || step.toolName === 'llm_reason') {
+        const promptTxt = String(step.args?.prompt || plan.goal);
+        const res = await routeChatCompletion({
+          env,
+          ctx,
+          forcedGroup: 'agent',
+          payload: {
+            model: 'agent',
+            max_tokens: 1200,
+            temperature: 0.2,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are SOUL Agentic Executor. Base your response strictly on the verified step evidence provided. ' +
+                  'Never claim an unexecuted action succeeded.'
+              },
+              {
+                role: 'user',
+                content:
+                  `Objective: ${plan.goal}\nStep: ${step.title}\nTask: ${promptTxt}` +
+                  (plan.context ? `\nContext:\n${plan.context}` : '') +
+                  (completedEvidence ? `\n\nVerified Evidence:\n${completedEvidence}` : '')
+              }
+            ]
+          }
+        });
+        if (!res.ok) throw new Error(res.error || 'Reasoning step failed');
+        rawOut = res.json?.choices?.[0]?.message?.content || '';
+      } else {
+        rawOut = await executeAgentTool(env, ctx, step.toolName, step.args || {}, remoteToolMap);
+      }
+
+      const check = verifyToolEvidence(step, rawOut);
+      if (!check.verified) throw new Error(check.error);
+
+      step.status = 'verified';
+      step.evidence = check.evidence;
+      step.error = null;
+      step.durationMs = Date.now() - started;
+      await recordSoulAuditEvent(env, {
+        planId: plan.id,
+        stepId: step.id,
+        action: `exec:${step.toolName}`,
+        riskLevel: step.riskLevel,
+        ok: true,
+        evidence: check.evidence
+      });
+      return true;
+    } catch (err) {
+      step.error = err?.message || 'Step failed';
+      if (attempt < maxAttempts) continue;
+      step.status = 'failed';
+      step.durationMs = Date.now() - started;
+      await recordSoulAuditEvent(env, {
+        planId: plan.id,
+        stepId: step.id,
+        action: `exec:${step.toolName}`,
+        riskLevel: step.riskLevel,
+        ok: false,
+        evidence: step.error
+      });
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function runSoulPlanExecution({ env, ctx, planId }) {
+  const plan = await getSoulPlan(env, planId);
+  if (!plan) throw new Error(`Plan not found: ${planId}`);
+  if (plan.status === 'cancelled' || plan.status === 'completed') return plan;
+
+  const policyCfg = getSoulPolicyConfig();
+  const remoteTools = (Array.isArray(plan.useMcps) && plan.useMcps.length === 0)
+    ? []
+    : await discoverRemoteMcpTools(plan.useMcps, env);
+  const remoteToolMap = new Map();
+  for (const rt of remoteTools) remoteToolMap.set(rt.namespacedName, rt);
+
+  plan.status = 'running';
+  await saveSoulPlan(env, plan);
+
+  for (let wave = 0; wave < 12; wave++) {
+    const latest = await getSoulPlan(env, plan.id);
+    if (latest?.status === 'cancelled') return latest;
+
+    const byId = new Map(plan.steps.map(s => [s.id, s]));
+    const runnable = [];
+
+    for (const s of plan.steps) {
+      if (s.status !== 'pending' && s.status !== 'approved_ready') continue;
+      const deps = s.dependsOn || [];
+      const anyDepFailed = deps.some(d => {
+        const dep = byId.get(d);
+        return dep && (dep.status === 'failed' || dep.status === 'denied' || dep.status === 'skipped');
+      });
+      if (anyDepFailed && s.condition === 'on_previous_success') {
+        s.status = 'skipped';
+        s.error = 'Skipped because upstream dependency did not succeed';
+        continue;
+      }
+      const depsResolved = deps.every(d => {
+        const dep = byId.get(d);
+        return !dep || dep.status === 'verified' || (s.condition === 'always' && dep.status === 'skipped');
+      });
+      if (depsResolved) runnable.push(s);
+    }
+
+    if (!runnable.length) break;
+
+    // Level 3 Approval Gate check before executing runnable steps
+    const blockedL3 = runnable.find(s =>
+      s.riskLevel >= 3 && !policyCfg.autoApproveLevel3 && s.approvalStatus !== 'approved'
+    );
+    if (blockedL3) {
+      blockedL3.status = 'awaiting_approval';
+      plan.status = 'awaiting_approval';
+      await saveSoulPlan(env, plan);
+      await recordSoulAuditEvent(env, {
+        planId: plan.id,
+        stepId: blockedL3.id,
+        actor: 'permission_guard',
+        action: `await_approval:${blockedL3.toolName}`,
+        riskLevel: blockedL3.riskLevel,
+        ok: true,
+        evidence: `Paused before Level 3 consequential action (${blockedL3.title})`
+      });
+      return plan;
+    }
+
+    for (const s of runnable) s.status = 'running';
+    await Promise.all(
+      runnable.map(s => executeSingleSoulStep({ env, ctx, plan, step: s, remoteToolMap }))
+    );
+    await saveSoulPlan(env, plan);
+  }
+
+  const hasPending = plan.steps.some(s => s.status === 'pending' || s.status === 'awaiting_approval');
+  const anyFailed = plan.steps.some(s => s.status === 'failed' || s.status === 'denied');
+  if (!hasPending) {
+    plan.status = anyFailed ? 'failed' : 'completed';
+    const verifiedSteps = plan.steps.filter(s => s.status === 'verified');
+    const lastEvidence = verifiedSteps.length ? verifiedSteps[verifiedSteps.length - 1].evidence : null;
+    plan.summary = lastEvidence || (anyFailed ? 'Plan stopped on failed or policy-denied step(s).' : 'Completed cleanly.');
+    await saveSoulPlan(env, plan);
+  }
+  return plan;
+}
+
+export async function decideSoulPlanApproval({ env, ctx, planId, stepId = null, decision = 'approve', editedArgs = null }) {
+  const plan = await getSoulPlan(env, planId);
+  if (!plan) throw new Error(`Plan not found: ${planId}`);
+  const target = stepId
+    ? plan.steps.find(s => s.id === stepId)
+    : plan.steps.find(s => s.status === 'awaiting_approval');
+  if (!target) throw new Error('No pending approval step found');
+
+  if (decision === 'approve') {
+    if (editedArgs && typeof editedArgs === 'object') {
+      target.args = editedArgs;
+    }
+    target.approvalStatus = 'approved';
+    target.status = 'approved_ready';
+    await recordSoulAuditEvent(env, {
+      planId: plan.id,
+      stepId: target.id,
+      actor: 'owner',
+      action: `approved:${target.toolName}`,
+      riskLevel: target.riskLevel,
+      ok: true,
+      evidence: 'Owner approved Level 3 execution checkpoint'
+    });
+    await saveSoulPlan(env, plan);
+    return await runSoulPlanExecution({ env, ctx, planId: plan.id });
+  }
+
+  target.approvalStatus = 'denied';
+  target.status = 'denied';
+  target.error = 'Denied by owner';
+  plan.status = 'cancelled';
+  plan.summary = `Execution stopped: owner denied Level 3 step "${target.title}".`;
+  await saveSoulPlan(env, plan);
+  await recordSoulAuditEvent(env, {
+    planId: plan.id,
+    stepId: target.id,
+    actor: 'owner',
+    action: `denied:${target.toolName}`,
+    riskLevel: target.riskLevel,
+    ok: false,
+    evidence: 'Owner denied Level 3 checkpoint'
+  });
+  return plan;
+}
+
+export async function cancelSoulPlan({ env, planId }) {
+  const plan = await getSoulPlan(env, planId);
+  if (!plan) return null;
+  plan.status = 'cancelled';
+  for (const s of plan.steps) {
+    if (s.status === 'pending' || s.status === 'awaiting_approval' || s.status === 'running') {
+      s.status = 'cancelled';
+    }
+  }
+  plan.summary = 'Cancelled by owner.';
+  await saveSoulPlan(env, plan);
+  await recordSoulAuditEvent(env, {
+    planId: plan.id,
+    actor: 'owner',
+    action: 'plan_cancelled',
+    riskLevel: 1,
+    ok: true,
+    evidence: 'Owner cancelled workflow execution'
+  });
+  return plan;
 }

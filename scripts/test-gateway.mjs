@@ -1416,6 +1416,74 @@ async function run() {
     }
   }
 
+  // 48. Phase 3: SOUL Agentic DAG Execution Engine, Permission Gate & Approval Checkpoint
+  {
+    const exRes = await api('/v1/soul/execute', {
+      body: {
+        goal: 'Check gateway status and summarize with an approved consequential confirmation step',
+        steps: [
+          {
+            id: 's1_status',
+            title: 'Read gateway health status',
+            kind: 'tool_call',
+            toolName: 'gateway_status',
+            args: {},
+            dependsOn: [],
+            riskLevel: 1
+          },
+          {
+            id: 's2_reason',
+            title: 'Prepare concise draft summary',
+            kind: 'llm_reason',
+            toolName: 'llm_reason',
+            args: { prompt: 'Summarize in 1 line using status evidence.' },
+            dependsOn: ['s1_status'],
+            condition: 'on_previous_success',
+            riskLevel: 2
+          },
+          {
+            id: 's3_confirm',
+            title: 'Confirm consequential publication step',
+            kind: 'llm_reason',
+            toolName: 'llm_reason',
+            args: { prompt: 'Reply literally: APPROVED_VERIFIED' },
+            dependsOn: ['s2_reason'],
+            condition: 'on_previous_success',
+            riskLevel: 3
+          }
+        ]
+      }
+    });
+    assert.equal(exRes.status, 200);
+    const exJ = await exRes.json();
+    assert.equal(exJ.ok, true);
+    const planId = exJ.plan?.id;
+    assert.ok(planId, 'Missing plan.id');
+    assert.equal(exJ.plan.status, 'awaiting_approval', `Expected awaiting_approval, got ${exJ.plan.status}`);
+    assert.equal(exJ.plan.steps[0].status, 'verified');
+    assert.equal(exJ.plan.steps[1].status, 'verified');
+    assert.equal(exJ.plan.steps[2].status, 'awaiting_approval');
+
+    const appRes = await api(`/v1/soul/runs/${planId}/approve`, {
+      body: { stepId: 's3_confirm', decision: 'approve' }
+    });
+    assert.equal(appRes.status, 200);
+    const appJ = await appRes.json();
+    assert.equal(appJ.plan?.status, 'completed');
+    assert.equal(appJ.plan?.steps?.[2]?.status, 'verified');
+
+    const runsRes = await api('/v1/soul/runs');
+    assert.equal(runsRes.status, 200);
+    const runsJ = await runsRes.json();
+    assert.ok((runsJ.runs || []).some(r => r.id === planId));
+    assert.ok((runsJ.audit || []).length >= 2, 'Expected SOUL audit records');
+
+    const polRes = await api('/v1/soul/policies');
+    assert.equal(polRes.status, 200);
+
+    console.log(`✓ SOUL Agentic DAG Engine [plan=${planId}, L3 pause->approve->verified, d1=${runsJ.d1Bound}]`);
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

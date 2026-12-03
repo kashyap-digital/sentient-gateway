@@ -152,6 +152,19 @@ let lastCodingTrafficAt = 0;
 let cacheEpoch = 1;
 const globalRpmBucket = { windowStart: 0, count: 0 };
 
+let soulTablesReady = false;
+let soulPolicies = {
+  autoApproveLevel1: true,
+  autoApproveLevel2: true,
+  autoApproveLevel3: false,
+  maxStepsPerPlan: 8,
+  stepTimeoutMs: 12000,
+  toolOverrides: {}, // toolName -> 1 | 2 | 3 | 'deny'
+  skillCaps: {}      // skillId -> 1 | 2 | 3
+};
+let soulPlansMap = {}; // planId -> plan
+let soulAuditRing = []; // ring max 80
+
 const DEFAULT_EVOLUTION_STATE = {
   epoch: 1,
   dynamicVerifiedTools: [],   // ["provider:model"] auto-promoted from verified tool calls
@@ -178,8 +191,8 @@ export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
-    noteKvRead(11);
-    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw, logsRaw, wdRaw] = await Promise.all([
+    noteKvRead(12);
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw, logsRaw, wdRaw, soulRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
       env.GATEWAY_KV.get('deadmodels:v1', 'json'),
@@ -190,8 +203,14 @@ export async function hydrateFromKV(env) {
       env.GATEWAY_KV.get('schedules:v1', 'json'),
       env.GATEWAY_KV.get('publishprep:v1', 'json'),
       env.GATEWAY_KV.get('logs:v1', 'json'),
-      env.GATEWAY_KV.get('watchdog:v1', 'json')
+      env.GATEWAY_KV.get('watchdog:v1', 'json'),
+      env.GATEWAY_KV.get('soul:v1', 'json')
     ]);
+    if (soulRaw && typeof soulRaw === 'object') {
+      if (soulRaw.policies) soulPolicies = { ...soulPolicies, ...soulRaw.policies };
+      if (soulRaw.plans && typeof soulRaw.plans === 'object') soulPlansMap = soulRaw.plans;
+      if (Array.isArray(soulRaw.audit)) soulAuditRing = soulRaw.audit.slice(0, 80);
+    }
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
         ...dynamicCatalog,
@@ -1698,6 +1717,158 @@ export function markCodingTraffic() {
 
 export function isCodingLaneHot(windowMs = 90_000) {
   return lastCodingTrafficAt > 0 && (Date.now() - lastCodingTrafficAt) < windowMs;
+}
+
+export async function ensureSoulTables(env) {
+  if (!env?.SOUL_DB || soulTablesReady) return Boolean(env?.SOUL_DB);
+  try {
+    await env.SOUL_DB.batch([
+      env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_plans (id TEXT PRIMARY KEY, title TEXT, goal TEXT, status TEXT, skill_id TEXT, plan_json TEXT, created_at TEXT, updated_at TEXT)'),
+      env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_audit (id TEXT PRIMARY KEY, plan_id TEXT, step_id TEXT, actor TEXT, action TEXT, risk_level INTEGER, ok INTEGER, evidence TEXT, created_at TEXT)'),
+      env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_devices (id TEXT PRIMARY KEY, alias TEXT, transport TEXT, platform TEXT, capabilities_json TEXT, permissions_json TEXT, status TEXT, last_seen_at TEXT)')
+    ]);
+    soulTablesReady = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function persistSoulKV(env) {
+  if (!env?.GATEWAY_KV) return;
+  const entries = Object.values(soulPlansMap)
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0))
+    .slice(0, 30);
+  const trimmed = {};
+  for (const p of entries) trimmed[p.id] = p;
+  soulPlansMap = trimmed;
+  try {
+    await env.GATEWAY_KV.put('soul:v1', JSON.stringify({
+      policies: soulPolicies,
+      plans: soulPlansMap,
+      audit: soulAuditRing.slice(0, 80)
+    }));
+  } catch {}
+}
+
+export function getSoulPolicyConfig() {
+  return {
+    ...soulPolicies,
+    toolOverrides: { ...(soulPolicies.toolOverrides || {}) },
+    skillCaps: { ...(soulPolicies.skillCaps || {}) }
+  };
+}
+
+export async function saveSoulPolicyConfig(env, next = {}) {
+  soulPolicies = {
+    ...soulPolicies,
+    ...(next.autoApproveLevel1 !== undefined ? { autoApproveLevel1: Boolean(next.autoApproveLevel1) } : {}),
+    ...(next.autoApproveLevel2 !== undefined ? { autoApproveLevel2: Boolean(next.autoApproveLevel2) } : {}),
+    ...(next.autoApproveLevel3 !== undefined ? { autoApproveLevel3: Boolean(next.autoApproveLevel3) } : {}),
+    ...(next.maxStepsPerPlan !== undefined ? { maxStepsPerPlan: Math.min(12, Math.max(1, Number(next.maxStepsPerPlan) || 8)) } : {}),
+    ...(next.stepTimeoutMs !== undefined ? { stepTimeoutMs: Math.min(25000, Math.max(2000, Number(next.stepTimeoutMs) || 12000)) } : {}),
+    ...(next.toolOverrides && typeof next.toolOverrides === 'object' ? { toolOverrides: next.toolOverrides } : {}),
+    ...(next.skillCaps && typeof next.skillCaps === 'object' ? { skillCaps: next.skillCaps } : {})
+  };
+  await persistSoulKV(env);
+  return getSoulPolicyConfig();
+}
+
+export async function saveSoulPlan(env, plan) {
+  if (!plan?.id) return null;
+  plan.updatedAt = new Date().toISOString();
+  soulPlansMap[plan.id] = plan;
+  if (await ensureSoulTables(env)) {
+    await env.SOUL_DB.prepare(
+      'INSERT OR REPLACE INTO soul_plans (id, title, goal, status, skill_id, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(
+      plan.id,
+      String(plan.title || '').slice(0, 120),
+      String(plan.goal || '').slice(0, 1000),
+      String(plan.status || 'planned'),
+      plan.skillId || null,
+      JSON.stringify(plan),
+      plan.createdAt || plan.updatedAt,
+      plan.updatedAt
+    ).run().catch(() => {});
+  }
+  await persistSoulKV(env);
+  return plan;
+}
+
+export async function getSoulPlan(env, id) {
+  if (soulPlansMap[id]) return soulPlansMap[id];
+  if (await ensureSoulTables(env)) {
+    const row = await env.SOUL_DB.prepare('SELECT plan_json FROM soul_plans WHERE id = ?').bind(id).first().catch(() => null);
+    if (row?.plan_json) {
+      try {
+        const parsed = JSON.parse(row.plan_json);
+        soulPlansMap[id] = parsed;
+        return parsed;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+export async function listSoulPlans(env, limit = 20) {
+  if (await ensureSoulTables(env)) {
+    const rows = await env.SOUL_DB.prepare('SELECT plan_json FROM soul_plans ORDER BY updated_at DESC LIMIT ?').bind(limit).all().catch(() => null);
+    if (rows?.results?.length) {
+      const list = [];
+      for (const r of rows.results) {
+        try { list.push(JSON.parse(r.plan_json)); } catch {}
+      }
+      if (list.length) return list;
+    }
+  }
+  return Object.values(soulPlansMap)
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0))
+    .slice(0, limit);
+}
+
+export async function recordSoulAuditEvent(env, entry) {
+  const rec = {
+    id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    createdAt: new Date().toISOString(),
+    planId: entry.planId || null,
+    stepId: entry.stepId || null,
+    actor: entry.actor || 'soul_engine',
+    action: String(entry.action || '').slice(0, 120),
+    riskLevel: Number(entry.riskLevel || 1),
+    ok: entry.ok !== false,
+    evidence: String(entry.evidence || '').slice(0, 400)
+  };
+  soulAuditRing.unshift(rec);
+  if (soulAuditRing.length > 80) soulAuditRing.length = 80;
+  if (await ensureSoulTables(env)) {
+    await env.SOUL_DB.prepare(
+      'INSERT OR REPLACE INTO soul_audit (id, plan_id, step_id, actor, action, risk_level, ok, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(
+      rec.id, rec.planId, rec.stepId, rec.actor, rec.action, rec.riskLevel, rec.ok ? 1 : 0, rec.evidence, rec.createdAt
+    ).run().catch(() => {});
+  }
+  return rec;
+}
+
+export async function listSoulAuditEvents(env, limit = 30) {
+  if (await ensureSoulTables(env)) {
+    const rows = await env.SOUL_DB.prepare('SELECT * FROM soul_audit ORDER BY created_at DESC LIMIT ?').bind(limit).all().catch(() => null);
+    if (rows?.results?.length) {
+      return rows.results.map(r => ({
+        id: r.id,
+        planId: r.plan_id,
+        stepId: r.step_id,
+        actor: r.actor,
+        action: r.action,
+        riskLevel: r.risk_level,
+        ok: Boolean(r.ok),
+        evidence: r.evidence,
+        createdAt: r.created_at
+      }));
+    }
+  }
+  return soulAuditRing.slice(0, limit);
 }
 
 // PHASE 1: Re-export quota functions for router access

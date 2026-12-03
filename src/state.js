@@ -46,6 +46,9 @@ let customKeysCache = {}; // provider -> string[]
 let virtualTokens = {};   // tokenString -> { id, label, allowedGroups, rpmLimit, createdAt, revoked }
 const tokenRateBuckets = new Map(); // tokenId -> { windowStart, count }
 const recentLogs = []; // ring buffer (max 25 entries)
+const debugLogsRing = []; // structured debug log buffer across edge/cron/telegram/render (max 80 entries)
+const gatewayBootTs = Date.now();
+let lastLogsFlushAt = 0;
 // PHASE 6 (Option D): Security audit log
 const securityAuditLog = []; // ring buffer (max 100 entries)
 // PHASE 6 (Option D): Anomaly tracking
@@ -150,8 +153,8 @@ export async function hydrateFromKV(env) {
   if (!env?.GATEWAY_KV) return;
   if (Date.now() - kvLoadedAt < KV_REFRESH_MS) return;
   try {
-    noteKvRead(9);
-    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw] = await Promise.all([
+    noteKvRead(10);
+    const [catRaw, keysRaw, deadRaw, telRaw, tokRaw, mgrRaw, evRaw, schedRaw, pubRaw, logsRaw] = await Promise.all([
       env.GATEWAY_KV.get('catalog:v1', 'json'),
       env.GATEWAY_KV.get('keys:custom:v1', 'json'),
       env.GATEWAY_KV.get('deadmodels:v1', 'json'),
@@ -160,7 +163,8 @@ export async function hydrateFromKV(env) {
       env.GATEWAY_KV.get('manager:v1', 'json'),
       env.GATEWAY_KV.get('evolution:v1', 'json'),
       env.GATEWAY_KV.get('schedules:v1', 'json'),
-      env.GATEWAY_KV.get('publishprep:v1', 'json')
+      env.GATEWAY_KV.get('publishprep:v1', 'json'),
+      env.GATEWAY_KV.get('logs:v1', 'json')
     ]);
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
@@ -201,6 +205,11 @@ export async function hydrateFromKV(env) {
     }
     if (schedRaw && typeof schedRaw === 'object') schedulesStore = schedRaw;
     if (Array.isArray(pubRaw)) publishPacksStore = pubRaw.slice(0, 15);
+    if (Array.isArray(logsRaw) && !debugLogsRing.length) {
+      for (const item of logsRaw.slice(0, 80)) {
+        if (item && typeof item === 'object') debugLogsRing.push(item);
+      }
+    }
     if (evRaw && typeof evRaw === 'object') {
       evolutionState = {
         ...DEFAULT_EVOLUTION_STATE,
@@ -686,8 +695,12 @@ export async function runServerManagerAction(env, action, params = {}) {
   }
   if (act === 'flush_logs') {
     recentLogs.length = 0;
+    debugLogsRing.length = 0;
     securityAuditLog.length = 0;
     anomalyState.anomalies.length = 0;
+    if (env?.GATEWAY_KV) {
+      await env.GATEWAY_KV.put('logs:v1', JSON.stringify([]));
+    }
     return { ok: true, action: act };
   }
   if (act === 'reset_defaults') {
@@ -983,9 +996,121 @@ export function recordTelemetry(env, ctx, { group = 'unknown', ok, cacheHit = fa
   }
 }
 
-export function recordAuditLog(entry) {
-  recentLogs.unshift({ ts: new Date().toISOString(), ...entry });
+export function recordDebugLog(entry, env = null) {
+  const level = entry?.level || (entry?.ok === false || (entry?.status && entry.status >= 400) ? 'error' : 'info');
+  const item = {
+    id: entry?.id || `log_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    ts: entry?.ts || new Date().toISOString(),
+    level: ['info', 'warn', 'error'].includes(level) ? level : 'info',
+    source: String(entry?.source || 'edge').slice(0, 24),
+    group: String(entry?.group || '-').slice(0, 32),
+    provider: String(entry?.provider || '-').slice(0, 32),
+    model: String(entry?.model || '-').slice(0, 80),
+    status: entry?.status ?? null,
+    latencyMs: entry?.latencyMs ?? null,
+    requestId: entry?.requestId || null,
+    message: String(entry?.message || (entry?.ok === false ? 'Request failed' : 'OK')).slice(0, 240),
+    detail: entry?.detail ? String(entry.detail).slice(0, 400) : null
+  };
+  debugLogsRing.unshift(item);
+  if (debugLogsRing.length > 80) debugLogsRing.length = 80;
+
+  if (env?.GATEWAY_KV && (item.level === 'error' || Date.now() - lastLogsFlushAt > 120_000)) {
+    if (Date.now() - lastLogsFlushAt > 60_000) {
+      lastLogsFlushAt = Date.now();
+      kvWriteMaybe(env, 'logs:v1', debugLogsRing.slice(0, 50));
+    }
+  }
+  return item;
+}
+
+export async function persistTelemetryAndLogsNow(env) {
+  if (!env?.GATEWAY_KV) return { ok: false, reason: 'no_kv' };
+  lastTelemetryFlushAt = Date.now();
+  lastLogsFlushAt = Date.now();
+  await Promise.all([
+    env.GATEWAY_KV.put('telemetry:v1', JSON.stringify(telemetry)),
+    env.GATEWAY_KV.put('logs:v1', JSON.stringify(debugLogsRing.slice(0, 50)))
+  ]);
+  return { ok: true, logsCount: debugLogsRing.length };
+}
+
+export function getFilteredDebugLogs({ level = '', source = '', q = '', limit = 60, extraLogs = [] } = {}) {
+  const merged = [...debugLogsRing, ...(Array.isArray(extraLogs) ? extraLogs : [])]
+    .sort((a, b) => String(b?.ts || '').localeCompare(String(a?.ts || '')));
+  const lvl = String(level || '').toLowerCase().trim();
+  const src = String(source || '').toLowerCase().trim();
+  const search = String(q || '').toLowerCase().trim();
+  return merged
+    .filter(item => {
+      if (lvl && lvl !== 'all' && String(item.level || '').toLowerCase() !== lvl) return false;
+      if (src && src !== 'all' && String(item.source || '').toLowerCase() !== src) return false;
+      if (search) {
+        const hay = `${item.source} ${item.group} ${item.provider} ${item.model} ${item.message} ${item.detail || ''} ${item.status || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    })
+    .slice(0, Math.min(120, Math.max(1, Number(limit) || 60)));
+}
+
+export function getUnifiedTelemetryReport(env, opts = {}) {
+  const snap = getStatusSnapshot(env);
+  const total = Number(telemetry.totalRequests || 0);
+  const successRate = total > 0 ? Number(((telemetry.ok / total) * 100).toFixed(1)) : 100;
+  const cacheHitRate = total > 0 ? Number(((telemetry.cacheHits / total) * 100).toFixed(1)) : 0;
+
+  const activeCooldowns = [];
+  for (const [provId, prov] of Object.entries(snap.providers || {})) {
+    for (const c of prov.cooldowns || []) {
+      activeCooldowns.push({ provider: provId, ...c });
+    }
+  }
+
+  return {
+    ok: true,
+    now: new Date().toISOString(),
+    isolateUptimeSec: Math.round((Date.now() - gatewayBootTs) / 1000),
+    telemetry: {
+      ...telemetry,
+      successRate,
+      cacheHitRate
+    },
+    quota: snap.quota,
+    renderBridge: snap.renderBridge,
+    renderMetrics: opts.renderTelemetry || null,
+    evolution: snap.evolution,
+    activeStickySessions: snap.activeStickySessions,
+    activeCooldowns,
+    deadModelsCount: snap.autoUpdate?.deadModels?.length || 0,
+    schedulesCount: Object.keys(schedulesStore).length,
+    anomaliesCount: anomalyState.anomalies?.length || 0,
+    anomalies: (anomalyState.anomalies || []).slice(-10),
+    modelLeaderboard: snap.modelLeaderboard,
+    recentLogs: snap.recentLogs,
+    debugLogs: getFilteredDebugLogs({
+      level: opts.level,
+      source: opts.source,
+      q: opts.q,
+      limit: opts.limit || 60,
+      extraLogs: opts.renderLogs || []
+    })
+  };
+}
+
+export function recordAuditLog(entry, env = null) {
+  const row = { ts: new Date().toISOString(), ...entry };
+  recentLogs.unshift(row);
   if (recentLogs.length > 25) recentLogs.length = 25;
+  recordDebugLog({
+    ...entry,
+    ts: row.ts,
+    source: entry?.source || 'edge',
+    level: entry?.ok === false || (entry?.status && entry.status >= 400) ? 'error' : 'info',
+    message: entry?.message || (entry?.ok === false
+      ? `${entry?.group || 'chat'} failed (${entry?.status || 'err'})`
+      : `${entry?.group || 'chat'} ${entry?.sticky ? '[sticky] ' : ''}-> ${entry?.provider || '-'}/${entry?.model || '-'}`)
+  }, env);
 }
 
 // PHASE 6 (Option D): Security audit logging

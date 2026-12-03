@@ -13,8 +13,28 @@ const SHARED_SECRET = String(process.env.RENDER_SHARED_SECRET || GATEWAY_TOKEN).
 
 const startedAt = Date.now();
 const jobs = new Map(); // jobId -> { id, kind, status, createdAt, finishedAt, result, error }
+const renderDebugLogs = [];
 let lastProbeReport = null;
 let loadedProvidersCount = 0;
+
+function addRenderLog(entry) {
+  const item = {
+    id: `rlog_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    ts: new Date().toISOString(),
+    level: entry.level || (entry.ok === false ? 'error' : 'info'),
+    source: 'render',
+    group: entry.group || '-',
+    provider: entry.provider || 'render',
+    model: entry.model || '-',
+    status: entry.status ?? (entry.ok === false ? 500 : 200),
+    latencyMs: entry.latencyMs ?? null,
+    message: String(entry.message || 'Render event').slice(0, 240),
+    detail: entry.detail ? String(entry.detail).slice(0, 400) : null
+  };
+  renderDebugLogs.unshift(item);
+  if (renderDebugLogs.length > 60) renderDebugLogs.length = 60;
+  return item;
+}
 
 // Build Cloudflare-compatible env object in Node RAM (pulls Vault from Cloudflare KV if local env keys absent)
 const runtimeEnv = {
@@ -364,12 +384,39 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && path === '/internal/reload') {
+    const t0 = Date.now();
     const synced = await hydrateVaultFromCloudflare();
+    await hydrateSkillsAndMcpsFromKV({ GATEWAY_KV: null }).catch(() => {});
+    addRenderLog({ group: 'sync', ok: synced.ok, latencyMs: Date.now() - t0, message: `Vault reload: ${synced.loadedProviders || 0} providers`, detail: JSON.stringify(synced) });
     return sendJson(res, 200, { ok: true, synced });
   }
 
+  if (req.method === 'GET' && path === '/internal/logs') {
+    return sendJson(res, 200, { ok: true, logs: renderDebugLogs.slice(0, 60) });
+  }
+
+  if (req.method === 'GET' && path === '/internal/telemetry') {
+    const mem = process.memoryUsage();
+    const allJobs = [...jobs.values()];
+    return sendJson(res, 200, {
+      ok: true,
+      service: 'ai-gateway-render',
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      memoryMB: Math.round(mem.rss / 1024 / 1024),
+      loadedProvidersCount,
+      activeJobs: allJobs.filter(j => j.status === 'running').length,
+      totalJobs: allJobs.length,
+      failedJobs: allJobs.filter(j => j.status === 'error').length,
+      lastProbeAt: lastProbeReport?.probedAt || null,
+      recentJobs: allJobs.slice(-15).reverse(),
+      logs: renderDebugLogs.slice(0, 40)
+    });
+  }
+
   if (req.method === 'POST' && path === '/internal/probe-all') {
+    const t0 = Date.now();
     const report = await probeAllProviders({ pushToGateway: body?.pushToGateway !== false });
+    addRenderLog({ group: 'probe', ok: true, latencyMs: Date.now() - t0, message: `Probed ${report.totalChecked} targets (${report.healthyCount} healthy)` });
     return sendJson(res, 200, { ok: true, report });
   }
 

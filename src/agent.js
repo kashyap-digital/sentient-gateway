@@ -997,7 +997,7 @@ export async function pingRenderHealth({ env }) {
   }
 }
 
-export async function tryOffloadToRender({ env, ctx, path, body, timeoutMs = null }) {
+export async function tryOffloadToRender({ env, ctx, path, method = 'POST', body, timeoutMs = null }) {
   const url = resolveRenderEndpoint(env);
   if (!url) return { offloaded: false, reason: 'not_configured' };
 
@@ -1010,12 +1010,12 @@ export async function tryOffloadToRender({ env, ctx, path, body, timeoutMs = nul
   const t0 = Date.now();
   try {
     const res = await fetch(`${url}${path}`, {
-      method: 'POST',
+      method,
       headers: {
         'Content-Type': 'application/json',
         ...(secret ? { 'X-Render-Secret': secret, Authorization: `Bearer ${secret}` } : {})
       },
-      body: JSON.stringify(body || {}),
+      ...(method === 'GET' || method === 'HEAD' ? {} : { body: JSON.stringify(body || {}) }),
       signal: controller.signal
     });
     clearTimeout(timer);

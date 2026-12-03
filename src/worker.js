@@ -50,7 +50,11 @@ import {
   deleteSchedule,
   getDueSchedules,
   markScheduleRun,
-  listPublishPacks
+  listPublishPacks,
+  recordDebugLog,
+  persistTelemetryAndLogsNow,
+  getFilteredDebugLogs,
+  getUnifiedTelemetryReport
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -565,7 +569,15 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
   }
   if (!result.ok) {
     recordTelemetry(env, ctx, { group: result.group, ok: false });
-    recordAuditLog({ group: result.group, provider: '-', model: body.model || '-', status: result.status || 503, ok: false });
+    recordAuditLog({
+      group: result.group,
+      provider: '-',
+      model: body.model || '-',
+      status: result.status || 503,
+      ok: false,
+      message: result.error,
+      detail: Array.isArray(result.attempts) ? result.attempts.map(a => `${a.provider}:${a.status || a.reason || 'err'}`).join(', ') : null
+    }, env);
     return jsonResponse({
       error: {
         message: result.error,
@@ -594,7 +606,7 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     redacted: result.redactedCount || 0,
     status: 200,
     ok: true
-  });
+  }, env);
 
   const metaHeaders = {
     'X-Gateway-Group': result.group,
@@ -1019,6 +1031,13 @@ async function executeScheduleItem({ env, ctx, sched }) {
   }
 
   await markScheduleRun(env, sched.id, out);
+  recordDebugLog({
+    source: 'cron',
+    group: sched.taskType,
+    ok: out.ok,
+    status: out.ok ? 200 : 500,
+    message: `Schedule [${sched.id}] via ${out.via || 'edge'}: ${out.summary || (out.ok ? 'OK' : 'failed')}`
+  }, env);
   if (sched.notifyTelegram) {
     await sendAlertNow(`Cron [${sched.name}] (${out.ok ? 'OK' : 'FAIL'})`, { summary: out.summary, via: out.via }).catch(() => {});
   }
@@ -1230,9 +1249,11 @@ async function processTelegramUpdate({ env, ctx, update }) {
       sessionKey: `tg:${chatId}`
     });
     if (!agRes.ok) {
+      recordDebugLog({ source: 'telegram', group: 'agent', ok: false, status: 502, message: agRes.error }, env);
       await tgSendLongMessage(token, chatId, `Error: ${agRes.error}`, msg.message_id);
       return;
     }
+    recordDebugLog({ source: 'telegram', group: 'agent', provider: agRes.provider, model: agRes.model, ok: true, message: `Telegram agent reply (${agRes.steps || 1} steps)` }, env);
     reply = agRes.reply || '(done)';
     footer = `\n\n[${agRes.provider}/${agRes.model}${agRes.toolTrace?.length ? ` · ${agRes.toolTrace.length} tool(s)` : ''}]`;
   } else {
@@ -1250,6 +1271,7 @@ async function processTelegramUpdate({ env, ctx, update }) {
       sessionKey: `tg:${chatId}`
     });
     if (!res.ok) {
+      recordDebugLog({ source: 'telegram', group: sess.model, ok: false, status: res.status || 502, message: res.error }, env);
       await tgSendLongMessage(token, chatId, `Error: ${res.error}`, msg.message_id);
       return;
     }
@@ -1851,10 +1873,76 @@ export default {
       if (request.method === 'POST' && path === '/v1/admin/telegram/webhook') {
         try {
           const res = await tgRegisterWebhook(env, url.origin);
+          recordDebugLog({ source: 'telegram', group: 'webhook', ok: res.ok, message: `Telegram webhook register: ${res.ok ? 'OK' : 'failed'}` }, env);
           return jsonResponse(res, res.ok ? 200 : 502);
         } catch (err) {
+          recordDebugLog({ source: 'telegram', group: 'webhook', ok: false, status: 400, message: err.message }, env);
           return jsonResponse({ ok: false, error: err.message }, 400);
         }
+      }
+      if (request.method === 'GET' && path === '/v1/admin/telemetry') {
+        const wantRender = url.searchParams.get('render') !== 'false' && getRenderBridgeStatus(env).configured;
+        const renderData = wantRender
+          ? await tryOffloadToRender({ env, ctx, path: '/internal/telemetry', method: 'GET', timeoutMs: 4500 })
+          : { offloaded: false };
+        const report = getUnifiedTelemetryReport(env, {
+          level: url.searchParams.get('level') || '',
+          source: url.searchParams.get('source') || '',
+          q: url.searchParams.get('q') || '',
+          limit: url.searchParams.get('limit') || 60,
+          renderTelemetry: renderData.offloaded ? renderData.json : null,
+          renderLogs: renderData.offloaded ? (renderData.json?.logs || []) : []
+        });
+        return jsonResponse(report);
+      }
+      if (request.method === 'GET' && path === '/v1/admin/logs') {
+        const wantRender = url.searchParams.get('render') !== 'false' && getRenderBridgeStatus(env).configured;
+        const renderLogsRes = wantRender
+          ? await tryOffloadToRender({ env, ctx, path: '/internal/logs', method: 'GET', timeoutMs: 4000 })
+          : { offloaded: false };
+        const logs = getFilteredDebugLogs({
+          level: url.searchParams.get('level') || '',
+          source: url.searchParams.get('source') || '',
+          q: url.searchParams.get('q') || '',
+          limit: url.searchParams.get('limit') || 60,
+          extraLogs: renderLogsRes.offloaded ? (renderLogsRes.json?.logs || []) : []
+        });
+        return jsonResponse({ ok: true, count: logs.length, renderAttached: Boolean(renderLogsRes.offloaded), logs });
+      }
+      if (request.method === 'DELETE' && path === '/v1/admin/logs') {
+        const out = await runServerManagerAction(env, 'flush_logs');
+        return jsonResponse(out);
+      }
+      if (request.method === 'POST' && path === '/v1/admin/logs/ingest') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const items = Array.isArray(body?.logs) ? body.logs : (body?.message ? [body] : []);
+        for (const it of items.slice(0, 20)) {
+          recordDebugLog({ ...it, source: it.source || 'render' }, env);
+        }
+        return jsonResponse({ ok: true, ingested: items.slice(0, 20).length });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/sync/all') {
+        const syncRes = await syncFreeModelsCatalog(env);
+        const evoRes = await runServerEvolutionCycle(env);
+        const persisted = await persistTelemetryAndLogsNow(env);
+        const renderReload = getRenderBridgeStatus(env).configured
+          ? await tryOffloadToRender({ env, ctx, path: '/internal/reload', method: 'POST', body: {}, timeoutMs: 5000 })
+          : { offloaded: false, reason: 'not_configured' };
+        recordDebugLog({
+          source: 'sync',
+          group: 'full-sync',
+          ok: true,
+          message: `Synced catalog (${(syncRes.sources || []).length} sources), evo v${evoRes.epoch}, render=${renderReload.offloaded ? 'reloaded' : renderReload.reason}`
+        }, env);
+        return jsonResponse({
+          ok: true,
+          syncedAt: new Date().toISOString(),
+          catalog: { sources: syncRes.sources, changes: syncRes.changes },
+          evolution: { epoch: evoRes.epoch, verified: evoRes.summary?.verifiedCount || 0 },
+          persisted,
+          render: renderReload
+        });
       }
       // PHASE 8: Cloudflare-resident backup — download source, deployable worker,
       // credentials and provider vault straight from the gateway.

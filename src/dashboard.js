@@ -547,9 +547,17 @@ export function renderDashboardHTML(initialTab = 'chat') {
   </div>
 
   <div class="card" style="margin-bottom:16px">
-    <h2>Telemetry &amp; Adaptive Performance</h2>
+    <h2>Telemetry, Debug Logs &amp; Full-Stack Sync</h2>
     <div id="telemetryInfo" class="sub">No telemetry loaded yet.</div>
-    <div id="leaderboard" class="sub" style="margin:0"></div>
+    <div id="leaderboard" class="sub" style="margin:0 0 10px"></div>
+    <div class="row" style="margin-bottom:8px">
+      <select id="dbgLevel" style="width:auto" onchange="loadDebugLogsUI()"><option value="all">All Levels</option><option value="error">Errors</option><option value="warn">Warnings</option><option value="info">Info</option></select>
+      <select id="dbgSource" style="width:auto" onchange="loadDebugLogsUI()"><option value="all">All Sources</option><option value="edge">Edge</option><option value="render">Render</option><option value="cron">Cron</option><option value="telegram">Telegram</option><option value="sync">Sync</option></select>
+      <button onclick="syncAllStackUI()">🔄 Sync Full Stack</button>
+      <button class="sec" onclick="loadDebugLogsUI()">Refresh Logs</button>
+      <button class="sec" onclick="flushLogsUI()">Flush Logs</button>
+    </div>
+    <pre id="dbgLogsOut">Connect to stream merged Edge + Render + Cron + Telegram logs.</pre>
   </div>
 
   <div class="card" style="margin-bottom:16px">
@@ -661,6 +669,7 @@ async function refreshAll() {
     loadManagerAndPipelines();
     loadEvolutionUI();
     loadRenderAndSchedulesUI();
+    loadDebugLogsUI();
   } catch (e) {
     $('connMsg').textContent = 'Error: ' + e.message;
   }
@@ -1215,6 +1224,33 @@ async function activateTelegramBotUI() {
   $('alOut').textContent = 'Registering Telegram Bot Webhook...';
   const r = await fetch('/v1/admin/telegram/webhook', { method: 'POST', headers: headers(), body: '{}' });
   $('alOut').textContent = JSON.stringify(await r.json(), null, 2);
+}
+
+async function loadDebugLogsUI() {
+  try {
+    const lvl = $('dbgLevel')?.value || 'all';
+    const src = $('dbgSource')?.value || 'all';
+    const r = await fetch('/v1/admin/telemetry?render=true&level=' + encodeURIComponent(lvl) + '&source=' + encodeURIComponent(src), { headers: headers() });
+    if (!r.ok) return;
+    const j = await r.json();
+    const rows = (j.debugLogs || []).map(l =>
+      (l.ts || '').slice(11, 19) + ' [' + (l.level || 'info').toUpperCase() + '][' + (l.source || 'edge') + '] ' + (l.group || '-') + ' ' + (l.provider || '-') + '/' + (l.model || '-') + ' ' + (l.latencyMs != null ? l.latencyMs + 'ms ' : '') + (l.message || '') + (l.detail ? ' | ' + l.detail : '')
+    ).join('\\n');
+    $('dbgLogsOut').textContent = rows || 'No matching debug logs yet.';
+  } catch {}
+}
+
+async function syncAllStackUI() {
+  $('dbgLogsOut').textContent = 'Running full-stack synchronization (Catalog + Evolution + KV + Render)...';
+  const r = await fetch('/v1/admin/sync/all', { method: 'POST', headers: headers(), body: '{}' });
+  const j = await r.json();
+  showToast(j.ok ? '✓ Full Stack Synchronized' : 'Sync finished with warnings');
+  await refreshAll();
+}
+
+async function flushLogsUI() {
+  await fetch('/v1/admin/logs', { method: 'DELETE', headers: headers() });
+  loadDebugLogsUI();
 }
 
 // === Modern AI Chatbot WebApp Engine (Streaming SSE, Agentic/Web, Attachments, Mic, TTS) ===

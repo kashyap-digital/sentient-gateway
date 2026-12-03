@@ -1206,6 +1206,35 @@ async function run() {
     console.log(`✓ WebApp UI (/ + /app + manifest) & Telegram Webhook Guard [tgConfigured=${!!tgStatus.configured}]`);
   }
 
+  // 44. Unified Telemetry, Merged Debug Logs & Full-Stack Sync
+  {
+    const ingRes = await api('/v1/admin/logs/ingest', {
+      body: { source: 'render', level: 'warn', group: 'probe', message: 'CI telemetry ingest smoke log' },
+    });
+    assert.equal(ingRes.status, 200);
+    const ingJ = await ingRes.json();
+    assert.equal(ingJ.ok, true);
+
+    const telRes = await api('/v1/admin/telemetry?render=false&level=warn&source=render');
+    assert.equal(telRes.status, 200);
+    const telJ = await telRes.json();
+    assert.equal(telJ.ok, true);
+    assert.ok(typeof telJ.telemetry?.successRate === 'number', 'Missing telemetry.successRate');
+    assert.ok((telJ.debugLogs || []).some(l => l.message.includes('CI telemetry ingest smoke log')), 'Missing ingested warn log in unified telemetry');
+
+    const logsRes = await api('/v1/admin/logs?render=false&q=smoke');
+    assert.equal(logsRes.status, 200);
+    const logsJ = await logsRes.json();
+    assert.ok((logsJ.logs || []).length >= 1, 'Expected filtered log result');
+
+    const syncAllRes = await api('/v1/admin/sync/all', { method: 'POST', body: {} });
+    assert.equal(syncAllRes.status, 200);
+    const syncAllJ = await syncAllRes.json();
+    assert.equal(syncAllJ.ok, true);
+    assert.ok(syncAllJ.evolution?.epoch >= 1, 'Expected evolution epoch in sync/all');
+    console.log(`✓ Unified Telemetry, Debug Logs & Sync/All [reqs=${telJ.telemetry.totalRequests}, success=${telJ.telemetry.successRate}%, evo=v${syncAllJ.evolution.epoch}]`);
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

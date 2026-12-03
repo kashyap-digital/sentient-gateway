@@ -148,6 +148,7 @@ let watchdogState = {
   latestResearch: null
 };
 let lastWatchdogFlushAt = 0;
+let cacheEpoch = 1;
 const globalRpmBucket = { windowStart: 0, count: 0 };
 
 const DEFAULT_EVOLUTION_STATE = {

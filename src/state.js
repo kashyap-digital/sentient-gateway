@@ -818,7 +818,10 @@ export async function markModelDead(env, provider, model, status, reason) {
       for (const [dk, dv] of deadModels.entries()) {
         if (dv.until > now) obj[dk] = dv;
       }
-      await env.GATEWAY_KV.put('deadmodels:v1', JSON.stringify(obj));
+      // Use the shared KV write cap + change-detection coalescing so a
+      // free-tier `429 code 10048` daily write limit cannot be exhausted by
+      // repeated dead-model marks. Hot `deadModels` is in-memory; KV is backup.
+      kvWriteMaybe(env, 'deadmodels:v1', JSON.stringify(obj));
     } catch {}
   }
 }

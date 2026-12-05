@@ -77,6 +77,7 @@ import {
 } from './anthropic.js';
 import {
   routeChatCompletion,
+  withStreamKeepalive,
   routeParallelRace,
   routeImageGeneration,
   routeVideoGeneration,
@@ -739,7 +740,7 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
   };
 
   if (result.stream) {
-    const anthropicStream = openAIStreamToAnthropicStream(result.body, requestedModel);
+    const anthropicStream = withStreamKeepalive(openAIStreamToAnthropicStream(result.body, requestedModel));
     return new Response(anthropicStream, {
       status: 200,
       headers: {
@@ -801,7 +802,7 @@ async function handleResponses(request, env, ctx) {
     ...CORS_HEADERS
   };
   if (result.stream) {
-    return new Response(openAIStreamToResponsesStream(result.body, body?.model || 'auto'), {
+    return new Response(withStreamKeepalive(openAIStreamToResponsesStream(result.body, body?.model || 'auto')), {
       status: 200,
       headers: {
         'Content-Type': 'text/event-stream; charset=utf-8',

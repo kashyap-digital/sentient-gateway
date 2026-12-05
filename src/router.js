@@ -805,9 +805,12 @@ export async function routeChatCompletion({
 
 export async function routeImageGeneration({ env, ctx, prompt, model = 'pics', size = '1024x1024', timeoutMs = 30000 }) {
   const { candidates } = resolveCandidates('pics', 'pics');
+  const routeDeadlineAt = computeRouteDeadlineAt(env);
+  let deadlineExceeded = false;
   const attempts = [];
 
   for (const cand of candidates) {
+    if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
     if (model && model !== 'pics' && model !== 'pics/auto' && !MODEL_ALIASES[model] && cand.model !== model) {
       const matchesExplicit = candidates.some(c => c.model === model);
       if (matchesExplicit && cand.model !== model) continue;
@@ -820,8 +823,9 @@ export async function routeImageGeneration({ env, ctx, prompt, model = 'pics', s
     }
 
     for (const slot of keySlots.slice(0, 2)) {
+      if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, Math.max(1000, routeDeadlineAt - Date.now())));
       const startedAt = Date.now();
       try {
         const res = await callImageProvider({
@@ -869,28 +873,36 @@ export async function routeImageGeneration({ env, ctx, prompt, model = 'pics', s
         attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
       }
     }
+    if (deadlineExceeded) break;
   }
 
   return {
     ok: false,
     status: 503,
     group: 'pics',
-    error: 'All image generation providers failed or are out of quota.',
+    ...(deadlineExceeded ? { type: 'gateway_upstream_unavailable', code: 'upstream_timeout' } : {}),
+    error: deadlineExceeded
+      ? 'Gateway exceeded its route deadline waiting for an image provider. Retry.'
+      : 'All image generation providers failed or are out of quota.',
     attempts
   };
 }
 
 export async function routeVideoGeneration({ env, prompt, timeoutMs = 30000 }) {
   const candidates = GROUPS.video.candidates;
+  const routeDeadlineAt = computeRouteDeadlineAt(env);
+  let deadlineExceeded = false;
   const attempts = [];
 
   for (const cand of candidates) {
+    if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
     const keySlots = pickAvailableKeys(env, cand.provider);
     if (!keySlots.length) continue;
 
     for (const slot of keySlots.slice(0, 2)) {
+      if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, Math.max(1000, routeDeadlineAt - Date.now())));
       const startedAt = Date.now();
       try {
         const res = await callVideoProvider({
@@ -920,13 +932,17 @@ export async function routeVideoGeneration({ env, prompt, timeoutMs = 30000 }) {
         attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
       }
     }
+    if (deadlineExceeded) break;
   }
 
   return {
     ok: false,
     status: 503,
     group: 'video',
-    error: 'No active video-generation quota is currently available across configured keys (Gemini omni/video returned 429 quota exceeded; add a funded/trial Veo/Runway/Kling/Together video key to enable live video rendering).',
+    ...(deadlineExceeded ? { type: 'gateway_upstream_unavailable', code: 'upstream_timeout' } : {}),
+    error: deadlineExceeded
+      ? 'Gateway exceeded its route deadline waiting for a video provider. Retry.'
+      : 'No active video-generation quota is currently available across configured keys (Gemini omni/video returned 429 quota exceeded; add a funded/trial Veo/Runway/Kling/Together video key to enable live video rendering).',
     attempts
   };
 }
@@ -935,15 +951,19 @@ export async function routeEmbeddings({ env, input, model = null, timeoutMs = 20
   const candidates = model && EMBEDDING_CANDIDATES.some(c => c.model === model)
     ? EMBEDDING_CANDIDATES.filter(c => c.model === model)
     : EMBEDDING_CANDIDATES;
+  const routeDeadlineAt = computeRouteDeadlineAt(env);
+  let deadlineExceeded = false;
   const attempts = [];
 
   for (const cand of candidates) {
+    if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
     const keySlots = pickAvailableKeys(env, cand.provider);
     if (!keySlots.length) continue;
 
     for (const slot of keySlots.slice(0, 2)) {
+      if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, Math.max(1000, routeDeadlineAt - Date.now())));
       const startedAt = Date.now();
       try {
         const res = await callEmbeddingsProvider({
@@ -967,20 +987,31 @@ export async function routeEmbeddings({ env, input, model = null, timeoutMs = 20
         attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
       }
     }
+    if (deadlineExceeded) break;
   }
 
-  return { ok: false, status: 503, error: 'All embedding providers failed.', attempts };
+  return {
+    ok: false,
+    status: 503,
+    ...(deadlineExceeded ? { type: 'gateway_upstream_unavailable', code: 'upstream_timeout' } : {}),
+    error: deadlineExceeded ? 'Gateway exceeded its route deadline waiting for an embedding provider. Retry.' : 'All embedding providers failed.',
+    attempts
+  };
 }
 
 export async function routeAudioTranscription({ env, formData, audioBytes, timeoutMs = 30000 }) {
+  const routeDeadlineAt = computeRouteDeadlineAt(env);
+  let deadlineExceeded = false;
   const attempts = [];
   for (const cand of AUDIO_CANDIDATES) {
+    if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
     const keySlots = pickAvailableKeys(env, cand.provider);
     if (!keySlots.length) continue;
 
     for (const slot of keySlots.slice(0, 2)) {
+      if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, Math.max(1000, routeDeadlineAt - Date.now())));
       const startedAt = Date.now();
       try {
         const res = await callAudioTranscription({
@@ -1005,9 +1036,16 @@ export async function routeAudioTranscription({ env, formData, audioBytes, timeo
         attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
       }
     }
+    if (deadlineExceeded) break;
   }
 
-  return { ok: false, status: 503, error: 'All audio transcription providers failed.', attempts };
+  return {
+    ok: false,
+    status: 503,
+    ...(deadlineExceeded ? { type: 'gateway_upstream_unavailable', code: 'upstream_timeout' } : {}),
+    error: deadlineExceeded ? 'Gateway exceeded its route deadline waiting for an audio provider. Retry.' : 'All audio transcription providers failed.',
+    attempts
+  };
 }
 
 export async function routeParallelRace({ env, ctx, payload, forcedGroup = null, sessionKey = null, noRedact = false, timeoutMs = 60000, deadlineAt = null }) {
@@ -1096,14 +1134,18 @@ export async function routeParallelRace({ env, ctx, payload, forcedGroup = null,
 }
 
 export async function routeTTS({ env, input, voice = 'autumn', timeoutMs = 20000 }) {
+  const routeDeadlineAt = computeRouteDeadlineAt(env);
+  let deadlineExceeded = false;
   const attempts = [];
   for (const cand of TTS_CANDIDATES) {
+    if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
     const keySlots = pickAvailableKeys(env, cand.provider);
     if (!keySlots.length) continue;
 
     for (const slot of keySlots.slice(0, 2)) {
+      if (routeDeadlineAt - Date.now() < 4000) { deadlineExceeded = true; break; }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, Math.max(1000, routeDeadlineAt - Date.now())));
       const startedAt = Date.now();
       try {
         const res = await callTTSProvider({
@@ -1128,6 +1170,13 @@ export async function routeTTS({ env, input, voice = 'autumn', timeoutMs = 20000
         attempts.push({ provider: cand.provider, model: cand.model, status: 0, error: err.message });
       }
     }
+    if (deadlineExceeded) break;
   }
-  return { ok: false, status: 503, error: 'All TTS providers failed.', attempts };
+  return {
+    ok: false,
+    status: 503,
+    ...(deadlineExceeded ? { type: 'gateway_upstream_unavailable', code: 'upstream_timeout' } : {}),
+    error: deadlineExceeded ? 'Gateway exceeded its route deadline waiting for a TTS provider. Retry.' : 'All TTS providers failed.',
+    attempts
+  };
 }

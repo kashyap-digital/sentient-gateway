@@ -132,6 +132,7 @@ export function isRefusalText(text, { strict = false } = {}) {
   if (strict) {
     if (/\b(?:i(?:'m|\s+am)|as)\s+(?:just\s+)?an?\s+(?:ai|artificial\s+intelligence|language\s+model|assistant|chatbot)\b/i.test(s)) return true;
     if (/\b(?:i|we)\s+(?:can'?t|cannot|won'?t|will\s+not)\s+physically\b/i.test(s)) return true;
+    if (/\b(?:i|we)\s+(?:don'?t|do\s+not)\s+have\s+(?:a\s+)?(?:body|legs|arms|limbs|hands|physical\s+(?:form|body))\b/i.test(s)) return true;
     if (/\b(?:i|we)\s+(?:can'?t|cannot)\s+(?:do|perform)\s+that\b[^.!?\n]{0,60}\b(?:in\s+real\s+life|physically|for\s+real)\b/i.test(s)) return true;
     if (/\b(?:i|we)\s+(?:don'?t|do\s+not|can'?t|cannot|am\s+not|'m\s+not)\s+(?:have|perform|do)\s+(?:a\s+|any\s+)?(?:physical|real|body|legs|arms|actions?)\b/i.test(s)) return true;
     if (/\b(?:i|we)\s+(?:don'?t|do\s+not|can'?t|cannot)\s+(?:perform|do)\s+(?:any\s+)?(?:physical\s+)?actions?\b/i.test(s)) return true;
@@ -1021,11 +1022,11 @@ export async function routeChatCompletion({
           if (res.stream && res.body) {
             const uncensoredActive = payloadHasLiberated(perCandPayload)
               || looksUncensoredPrompt(perCandPayload.messages);
-            if (uncensoredActive && !isUncensoredModel(cand.model) && remainingMs() > 3500) {
+            if (uncensoredActive && !isUncensoredModel(cand.model) && remainingMs() > 1500) {
               const peek = await peekStreamForRefusal(res.body, {
                 maxChars: 600,
                 maxBytes: 12000,
-                maxWaitMs: Math.min(4000, Math.max(1200, remainingMs() - 5000)),
+                maxWaitMs: Math.min(4000, Math.max(500, remainingMs() - 1500)),
                 detectReasoningIntent: !intent?.hasTools,
                 requireVisibleContent: !intent?.hasTools
               });

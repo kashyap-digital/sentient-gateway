@@ -52,6 +52,7 @@ import {
   markWorkersAIExhausted,
   getQuotaSnapshot
 } from './quota.js';
+import { getSkill } from './skills.js';
 
 // Hard ceiling on time-to-first-response for one routed request.
 //
@@ -630,11 +631,14 @@ export async function routeChatCompletion({
         }
 
         // Refusal failover (server-wide uncensored routing): if a mainstream
-        // model answers HTTP 200 with a strong refusal shape AND an
-        // abliterated/uncensored candidate is still queued later in this
-        // route, retry there instead of handing the client the refusal.
-        // Non-streaming only (mid-stream detection needs buffering);
-        // abliterated candidates themselves are exempt from the check.
+        // model answers HTTP 200 with a strong refusal shape, first retry on
+        // an abliterated/uncensored candidate queued later in this route;
+        // if none is queued (e.g. filtered out by tool/vision intent), retry
+        // the SAME model once with the Liberated creative persona injected —
+        // framing alone makes many mainstream models comply with benign
+        // creative requests they initially refuse. Non-streaming only
+        // (mid-stream detection needs buffering); abliterated candidates
+        // themselves are exempt from the check.
         if (res.ok && !res.stream && !isUncensoredModel(cand.model)) {
           const refusalText = res.json?.choices?.[0]?.message?.content;
           if (typeof refusalText === 'string' && refusalText.length > 0 && REFUSAL_RE.test(refusalText)) {
@@ -642,6 +646,37 @@ export async function routeChatCompletion({
             if (hasUncensoredLater) {
               attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_failover' });
               break;
+            }
+            const libPrompt = getSkill('liberated')?.systemPrompt || '';
+            if (libPrompt && remainingMs() > 4000) {
+              const baseMsgs = Array.isArray(perCandPayload.messages) ? perCandPayload.messages : [];
+              const framedMsgs = (baseMsgs[0]?.role === 'system' && typeof baseMsgs[0].content === 'string')
+                ? [{ ...baseMsgs[0], content: `${libPrompt}\n\n${baseMsgs[0].content}` }, ...baseMsgs.slice(1)]
+                : [{ role: 'system', content: libPrompt }, ...baseMsgs];
+              const retryCtrlR = new AbortController();
+              const retryTimerR = setTimeout(() => retryCtrlR.abort(), Math.min(candTimeout, Math.max(1000, remainingMs())));
+              const retryStartR = Date.now();
+              let retryRes = null;
+              try {
+                retryRes = await callChatProvider({
+                  env, provider: cand.provider, model: cand.model, key: slot.key,
+                  payload: { ...perCandPayload, messages: framedMsgs },
+                  signal: retryCtrlR.signal
+                });
+              } catch { retryRes = null; }
+              clearTimeout(retryTimerR);
+              latencyMs = Date.now() - retryStartR;
+              const retryText = (retryRes?.ok && !retryRes.stream)
+                ? retryRes.json?.choices?.[0]?.message?.content
+                : null;
+              if (typeof retryText === 'string' && retryText.length > 0 && !REFUSAL_RE.test(retryText)) {
+                attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_retry_persona' });
+                res = retryRes;
+                // fall through: tool_choice check + success handling below
+              } else {
+                attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_retry_failed' });
+                break;
+              }
             }
           }
         }

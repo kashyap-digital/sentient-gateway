@@ -468,7 +468,11 @@ function applySkillToPayload(request, body, forcedGroup) {
   const explicitSkillId = body?.skill
     || request.headers.get('x-gateway-skill')
     || (modelStr.startsWith('skill:') ? modelStr.slice(6) : null);
-  const explicitSkill = explicitSkillId ? getSkill(explicitSkillId) : null;
+  const SKILL_ID_ALIASES = { uncensored: 'liberated', heretic: 'liberated', abliterated: 'liberated', abliteration: 'liberated' };
+  const explicitSkillIdNorm = explicitSkillId
+    ? (SKILL_ID_ALIASES[String(explicitSkillId).trim().toLowerCase()] || explicitSkillId)
+    : null;
+  const explicitSkill = explicitSkillIdNorm ? getSkill(explicitSkillIdNorm) : null;
 
   const pCfg = getPersonaConfig();
   const hasTools = Array.isArray(body?.tools) && body.tools.length > 0;
@@ -496,6 +500,16 @@ function applySkillToPayload(request, body, forcedGroup) {
     : null;
   const activeSkill = explicitSkill || detectedSkill;
 
+  // Uncensored-group targeting auto-applies the Liberated persona so even
+  // mainstream fallback models (used when abliterated candidates are
+  // unreachable) are framed permissively for creative work.
+  const modelLower = modelStr.trim().toLowerCase();
+  const wantsLiberated = forcedGroup === 'uncensored'
+    || /^(uncensored|heretic|abliterated|abliteration|dolphin|cydonia)$/.test(modelLower)
+    || reqPersona === 'liberated' || reqPersona === 'uncensored' || reqPersona === 'heretic' || reqPersona === 'abliterated';
+  const liberatedSkill = (!activeSkill && wantsLiberated) ? getSkill('liberated') : null;
+  const effectiveSkill = activeSkill || liberatedSkill;
+
   const injectedSys = [];
   if (applyKawaii) {
     const kw = getSkill('kawaii');
@@ -503,8 +517,8 @@ function applySkillToPayload(request, body, forcedGroup) {
       injectedSys.push({ role: 'system', content: `[Persona: ${kw.name}]\n${kw.systemPrompt}` });
     }
   }
-  if (activeSkill?.systemPrompt) {
-    injectedSys.push({ role: 'system', content: `[Active Skill: ${activeSkill.name} v${activeSkill.version || '1.0.0'}]\n${compileSkillSystemPrompt(activeSkill)}` });
+  if (effectiveSkill?.systemPrompt) {
+    injectedSys.push({ role: 'system', content: `[Active Skill: ${effectiveSkill.name} v${effectiveSkill.version || '1.0.0'}]\n${compileSkillSystemPrompt(effectiveSkill)}` });
   }
 
   const nextModel = modelStr.startsWith('skill:') && explicitSkill
@@ -517,8 +531,8 @@ function applySkillToPayload(request, body, forcedGroup) {
   return {
     body: injectedSys.length ? { ...body, model: nextModel, messages: [...injectedSys, ...(body.messages || [])] } : { ...body, model: nextModel },
     forcedGroup: nextForcedGroup,
-    activeSkill: activeSkill?.id || null,
-    activePersona: (applyKawaii || explicitSkill?.id === 'kawaii') ? 'kawaii' : 'off'
+    activeSkill: effectiveSkill?.id || null,
+    activePersona: effectiveSkill?.id === 'liberated' ? 'liberated' : ((applyKawaii || explicitSkill?.id === 'kawaii') ? 'kawaii' : 'off')
   };
 }
 

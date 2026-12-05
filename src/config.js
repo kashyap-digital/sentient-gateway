@@ -285,6 +285,22 @@ export function getModelMaxInputTokens(provider, model = '') {
   return getModelMaxContext(provider, model);
 }
 
+// Models that accept a reasoning-effort / thinking control. Used for
+// intent-based candidate filtering, provider forwarding gates, and
+// capability metadata in /v1/models + /v1/sync/clients (clients like
+// pi-ai/DeepSeek Harness validate reasoning effort against this metadata
+// and error out — after slow retries — when it is absent/false).
+export const REASONING_MODEL_RE = /(gpt-oss|qwen3|deepseek|kimi|glm-5|glm-4\.7|nemotron-3|thinking|reasoning|(^|\/)o[134](-|$))/i;
+
+export function modelSupportsReasoning(provider, model = '') {
+  const m = String(model || '').toLowerCase();
+  if (!m) return false;
+  if (provider === 'gemini') return /gemini-(2\.5|3)/.test(m);
+  if (REASONING_MODEL_RE.test(m)) return true;
+  const meta = PROVIDER_META[provider];
+  return Boolean(meta?.supportsReasoningEffort) && /(gpt-oss|qwen|deepseek|glm|kimi|nemotron|gemini)/.test(m);
+}
+
 export function isVisionModel(provider, model = '') {
   const m = String(model).toLowerCase();
   if (provider === 'gemini') return true;

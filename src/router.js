@@ -11,7 +11,8 @@ import {
   getModelMaxContext,
   getModelMaxInputTokens,
   isVisionModel,
-  isUncensoredModel
+  isUncensoredModel,
+  modelSupportsReasoning
 } from './config.js';
 import {
   pickAvailableKeys,
@@ -170,7 +171,10 @@ export function analyzeRequestIntent(payload, group) {
   // PHASE 3: Determine model tier preference
   const modelTier = complexityScore < 20 ? 'fast' : (complexityScore < 50 ? 'balanced' : 'powerful');
 
-  return { estimatedTokens, hasImages, hasTools, isLightweight, group, complexityScore, modelTier };
+  const reasoningEffortRaw = payload?.reasoning_effort ?? payload?.reasoning?.effort ?? null;
+  const reasoningEffort = reasoningEffortRaw ? String(reasoningEffortRaw).trim().toLowerCase() : null;
+
+  return { estimatedTokens, hasImages, hasTools, isLightweight, group, complexityScore, modelTier, reasoningEffort };
 }
 
 function candidateMatchesIntent(cand, intent, minContextOverride = 0) {
@@ -184,6 +188,9 @@ function candidateMatchesIntent(cand, intent, minContextOverride = 0) {
   if (intent.hasTools) {
     if (meta.supportsTools === false) return false;
     if (WEAK_TOOL_MODELS.has(cand.model)) return false;
+  }
+  if (intent.reasoningEffort && !modelSupportsReasoning(cand.provider, cand.model)) {
+    return false;
   }
 
   const requiredInput = Math.max(

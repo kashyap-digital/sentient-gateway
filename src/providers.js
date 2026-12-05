@@ -1,4 +1,4 @@
-import { PROVIDER_META } from './config.js';
+import { PROVIDER_META, REASONING_MODEL_RE } from './config.js';
 
 export function sanitizeToolSchema(schema, depth = 0, defs = null) {
   if (!schema || typeof schema !== 'object' || depth > 8) return { type: 'object', properties: {} };
@@ -522,6 +522,14 @@ function sanitizeMessagesForOpenAI(rawMessages, forwardMap = null) {
   return repaired;
 }
 
+function normalizeReasoningEffort(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (s === 'minimal' || s === 'low') return 'low';
+  if (s === 'medium') return 'medium';
+  if (s === 'high' || s === 'xhigh' || s === 'max') return 'high';
+  return null;
+}
+
 export function sanitizeOpenAIPayload(payload, model, providerMeta, toolCtx = null) {
   const ctxTools = toolCtx || normalizeInputTools(payload.tools);
   const usePolyfill = ctxTools.tools.length > 0 && (!providerMeta.supportsTools || payload._polyfillTools);
@@ -555,8 +563,17 @@ export function sanitizeOpenAIPayload(payload, model, providerMeta, toolCtx = nu
       out.stop = payload.stop;
     }
     if (payload.response_format !== undefined) out.response_format = payload.response_format;
-    if (payload.reasoning_effort !== undefined) {
-      out.reasoning_effort = payload.reasoning_effort;
+    const requestedEffort = payload.reasoning_effort !== undefined
+      ? payload.reasoning_effort
+      : payload.reasoning?.effort;
+    if (requestedEffort !== undefined) {
+      // Gate forwarding: only providers/models that actually accept a
+      // reasoning effort we forward to (normalized). Others reject unknown
+      // params with 400s that burn failover attempts and time.
+      const eff = normalizeReasoningEffort(requestedEffort);
+      if (eff && (providerMeta.supportsReasoningEffort || REASONING_MODEL_RE.test(String(model || '')))) {
+        out.reasoning_effort = eff;
+      }
     } else if (
       payload._autoReasoningLow !== false &&
       ctxTools.tools.length > 0 &&

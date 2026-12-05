@@ -6,7 +6,8 @@ import {
   AUDIO_CANDIDATES,
   TTS_CANDIDATES,
   PROVIDER_META,
-  getModelMaxContext
+  getModelMaxContext,
+  modelSupportsReasoning
 } from './config.js';
 import {
   getStatusSnapshot,
@@ -405,6 +406,7 @@ function buildModelsList() {
     const id = `${provider}:${model}`;
     if (seen.has(id) || isModelDead(provider, model)) return;
     seen.add(id);
+    const reasoning = modelSupportsReasoning(provider, model);
     items.push({
       id,
       object: 'model',
@@ -413,7 +415,11 @@ function buildModelsList() {
       provider_label: PROVIDER_META[provider]?.label || provider,
       context_length: getModelMaxContext(provider, model),
       max_output_tokens: extra.max_output_tokens || 8192,
-      ...extra
+      ...extra,
+      reasoning,
+      supports_reasoning_effort: reasoning,
+      capabilities: { reasoning, tool_use: Boolean(PROVIDER_META[provider]?.supportsTools) },
+      ...(reasoning ? { supported_reasoning_levels: ['low', 'medium', 'high'] } : {})
     });
   };
 
@@ -426,7 +432,11 @@ function buildModelsList() {
     description: 'Smart Auto-Router — automatically selects the optimal free model, tools, and skills per query.',
     section: 'Auto Mode',
     context_length: 128000,
-    max_output_tokens: 16384
+    max_output_tokens: 16384,
+    reasoning: true,
+    supports_reasoning_effort: true,
+    capabilities: { reasoning: true, tool_use: true },
+    supported_reasoning_levels: ['low', 'medium', 'high']
   });
   seen.add('auto');
 
@@ -1578,7 +1588,16 @@ export default {
       for (const m of modelsList.data || []) {
         opencodeModels[m.id] = {
           name: m.id === 'auto' ? 'Auto Mode (Smart Gateway Router)' : `${m.id} (${m.provider_label || m.owned_by})`,
-          limit: { context: m.context_length || 128000, output: m.max_output_tokens || 8192 }
+          limit: { context: m.context_length || 128000, output: m.max_output_tokens || 8192 },
+          reasoning: Boolean(m.reasoning),
+          capabilities: {
+            reasoning: Boolean(m.reasoning),
+            toolcall: Boolean(m.capabilities?.tool_use),
+            temperature: true,
+            input: { text: true, image: m.modality === 'vision' },
+            output: { text: true }
+          },
+          ...(m.reasoning ? { supported_reasoning_levels: ['low', 'medium', 'high'] } : {})
         };
       }
       return jsonResponse({

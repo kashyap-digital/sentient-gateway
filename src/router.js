@@ -78,6 +78,20 @@ export function computeRouteDeadlineAt(env, from = Date.now()) {
   return from + wanted;
 }
 
+// Slice the route deadline per candidate. Without this, a provider that
+// accepts the connection but never sends a first byte (seen with Gemini
+// direct) consumes the whole 25s deadline, so the fast fallback behind it
+// is skipped and the client gets a 503 even though another free model
+// would have answered in ~2s. Reserving a fallback slice only costs time
+// when the first candidate is already too slow to win the request.
+export function computeCandidateBudgetMs(remainingMs, candidatesLeft, baseTimeoutMs, minMs = 1500) {
+  const left = Math.max(0, Number(remainingMs) || 0);
+  const base = Math.max(minMs, Number(baseTimeoutMs) || minMs);
+  if (candidatesLeft <= 1) return Math.min(base, Math.max(minMs, left));
+  const reserve = Math.min(10000, Math.max(4000, Math.floor(left * 0.4)));
+  return Math.min(base, Math.max(minMs, left - reserve));
+}
+
 // Strong refusal shapes only (tight on purpose: "I can't help but notice…"
 // must NOT match). Used by refusal-failover: a mainstream model that refuses
 // a benign-but-edgy request with HTTP 200 is retried on an abliterated
@@ -526,9 +540,13 @@ export async function routeChatCompletion({
       ? effectiveTimeout
       : Math.min(effectiveTimeout, PROVIDER_META[cand.provider]?.timeoutMs || effectiveTimeout);
     let deadlineHit = false;
+    const candidatesLeft = cappedCandidates.length - candIdx;
     for (let k = 0; k < maxKeysForProvider; k++) {
       if (remainingMs() < 4000) { deadlineHit = true; deadlineExceeded = true; break; }
-      const candTimeout = Math.min(baseCandTimeout, Math.max(1000, remainingMs()));
+      const candTimeout = Math.min(
+        computeCandidateBudgetMs(remainingMs(), candidatesLeft, baseCandTimeout),
+        Math.max(1000, remainingMs())
+      );
       const slot = keySlots[k];
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), candTimeout);

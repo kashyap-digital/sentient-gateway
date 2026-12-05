@@ -116,21 +116,76 @@ async function ddgHtmlSearch(query, limit) {
   return results;
 }
 
-// SearXNG metasearch. SearXNG is self-hostable / instance-based; no API key,
-// but the instance must allow `format=json`. `baseUrl` can be passed explicitly
-// or via env.SEARXNG_URL / env.SEARXNG_BASE_URL.
-async function searxngSearch(query, limit, baseUrl) {
-  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (!base) return [];
-  const url = `${base}/search?q=${encodeURIComponent(query)}&format=json&categories=general&safesearch=0&language=en`;
-  const j = await fetchJson(url, 9000, { 'Accept': 'application/json' });
+const SEARX_SPACE_INSTANCES_URL = 'https://searx.space/data/instances.json';
+
+// Discover live SearXNG instances from https://searx.space (its data feed is
+// https://searx.space/data/instances.json). Filters to online HTTPS "normal"
+// instances with working search; best first. Used when the configured instance
+// fails or none is configured. No key.
+async function discoverSearxngInstances(limit = 12, instanceListUrl = SEARX_SPACE_INSTANCES_URL) {
+  const j = await fetchJson(instanceListUrl, 9000, { 'Accept': 'application/json' });
+  const instances = j?.instances;
+  let entries = [];
+  if (instances && typeof instances === 'object') entries = Object.entries(instances);
+  else if (Array.isArray(instances)) entries = instances.map(u => [typeof u === 'string' ? u : u?.url, u]);
+  const out = [];
+  for (const [url, meta] of entries) {
+    const base = String(url || '').trim().replace(/\/+$/, '');
+    if (!base || !base.startsWith('https://') || base.endsWith('.onion')) continue;
+    if (meta && typeof meta === 'object') {
+      if (meta.main === false) continue;
+      if (meta.network_type && meta.network_type !== 'normal') continue;
+      if (meta.http && typeof meta.http.status_code === 'number' && meta.http.status_code !== 200) continue;
+      if (meta.error) continue;
+      const search = meta.timing?.search || {};
+      // Prefer instances with working engines; don't hard-require in case schema differs.
+      if (typeof search.working_engines === 'number' && search.working_engines < 1 && (search.success_percentage ?? 0) < 1) continue;
+    }
+    out.push({ base, score: Number(meta?.timing?.search?.success_percentage ?? meta?.timing?.search?.all?.value ?? 0) || 0 });
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, limit).map(o => o.base);
+}
+
+async function trySearxngInstance(base, query, limit) {
+  const b = String(base || '').trim().replace(/\/+$/, '');
+  if (!b) return [];
+  const url = `${b}/search?q=${encodeURIComponent(query)}&format=json&categories=general&safesearch=0&language=en`;
+  let j = null;
+  try { j = await fetchJson(url, 9000, { 'Accept': 'application/json' }); } catch { j = null; }
   const items = Array.isArray(j?.results) ? j.results : [];
   return items.map(r => ({
     title: stripTags(r.title || r.pretty_url || r.url || '').slice(0, 200),
     url: r.url || r.link || '',
     snippet: stripTags(r.content || r.snippet || r.abstract || '').slice(0, 300),
-    source: 'searxng'
+    source: 'searxng',
+    instance: b
   })).filter(r => r.url).slice(0, limit);
+}
+
+// SearXNG metasearch with instance failover. SearXNG is self-hostable; no API
+// key, but the instance must allow `format=json`. `baseUrl` (env.SEARXNG_URL /
+// env.SEARXNG_BASE_URL / `searxngUrl`) is tried first; on failure OR empty
+// results, new instances are discovered from https://searx.space
+// (data/instances.json) and tried in turn. `maxInstances` bounds fan-out.
+async function searxngSearch(query, limit, baseUrl, { maxInstances = 5, instanceListUrl = SEARX_SPACE_INSTANCES_URL } = {}) {
+  const configured = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const tried = new Set();
+  const bases = [];
+  if (configured) bases.push(configured);
+  // Discover candidate instances from https://searx.space (works if none configured too).
+  const discovered = await discoverSearxngInstances(maxInstances + 4, instanceListUrl).catch(() => []);
+  for (const b of discovered) bases.push(b);
+  for (const base of bases) {
+    const key = base.toLowerCase();
+    if (tried.has(key)) continue;
+    tried.add(key);
+    let results = [];
+    try { results = await trySearxngInstance(base, query, limit); } catch { results = []; }
+    if (results.length) return results;
+    if (tried.size >= maxInstances + (configured ? 1 : 0)) break;
+  }
+  return [];
 }
 
 function stripXml(s) {

@@ -447,6 +447,7 @@ function buildModelsList() {
   // List all dynamically synced free models across every connected provider
   const dyn = getDynamicCatalog();
   for (const [prov, models] of Object.entries(dyn.liveProviderModels || {})) {
+    if (prov === 'puter') continue; // paid (user-pays) catalog removed under free-only policy
     for (const m of models || []) {
       pushModel(prov, m, { modality: 'chat' });
     }
@@ -455,10 +456,7 @@ function buildModelsList() {
   for (const m of dyn.discoveredFreeModels?.xkiro || []) pushModel('xkiro', m, { modality: 'chat' });
   for (const m of dyn.discoveredFreeModels?.github || []) pushModel('github', m, { modality: 'chat' });
 
-  // Puter.js free frontier catalog
-  for (const m of (dyn.puterModels || []).slice(0, 150)) {
-    pushModel('puter', m, { modality: 'chat', description: 'Puter.js (User-Pays Free AI)' });
-  }
+  // Puter (paid/user-pays) catalog intentionally not listed: free-only server.
 
   return { object: 'list', data: items };
 }

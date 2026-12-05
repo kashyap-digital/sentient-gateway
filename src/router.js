@@ -348,7 +348,12 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
   if (colonIdx > 0) {
     const prov = raw.slice(0, colonIdx);
     const mod = raw.slice(colonIdx + 1);
-    if (PROVIDER_META[prov]) {
+    // Free-only policy: paid direct ids are not routed — Puter (user-pays
+    // provider) entirely, and OpenRouter per-token models (everything
+    // except :free variants and the openrouter/free pseudo-model).
+    const isPaidDirect = prov === 'puter'
+      || (prov === 'openrouter' && mod !== 'openrouter/free' && !mod.endsWith(':free'));
+    if (PROVIDER_META[prov] && !isPaidDirect) {
       return {
         group: 'direct',
         candidates: [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates.filter(c => !isModelDead(c.provider, c.model))]
@@ -360,7 +365,7 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
   if (slashIdx > 0) {
     const prov = raw.slice(0, slashIdx);
     const mod = raw.slice(slashIdx + 1);
-    if (PROVIDER_META[prov] && prov !== 'openrouter') {
+    if (PROVIDER_META[prov] && prov !== 'openrouter' && prov !== 'puter') {
       return {
         group: 'direct',
         candidates: [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates]

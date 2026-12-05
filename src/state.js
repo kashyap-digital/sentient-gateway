@@ -1,10 +1,21 @@
-import { PROVIDER_META, WEAK_TOOL_MODELS, VERIFIED_TOOL_MODELS } from './config.js';
+import { PROVIDER_META, WEAK_TOOL_MODELS, VERIFIED_TOOL_MODELS, GROUPS, VISION_CANDIDATES, EMBEDDING_CANDIDATES, AUDIO_CANDIDATES, TTS_CANDIDATES } from './config.js';
 import { isSlotResting, getSlotReqToday, getQuotaSnapshot, getKeyRpmLimit, setKeyRpmLimit, predictKeyExhaustion, getPredictedExhaustions, getUsageAnalytics, getProviderHealthReport, checkExhaustionAlerts, getAlertHistory, recordAnalytics, getAnalyticsHistory, setProviderBudget, recordBudgetUsage, getBudgetStatus, shouldDowngradeModel, setGlobalDailyBudget, getBudgetAlerts , kvWriteMaybe, noteKvRead } from './quota.js';
 
 const cooldowns = new Map();
 const rrCursor = new Map();
 const stats = new Map();
 const deadModels = new Map(); // "provider::model" -> { until, status, reason }
+// Operator-curated candidates from config: dynamic-catalog pruning must
+// never silently drop these (e.g. paid OpenRouter models are absent from
+// the :free live list, which previously filtered Dolphin/Cydonia out of
+// the uncensored group before any attempt was made).
+const CURATED_MODEL_KEYS = (() => {
+  const s = new Set();
+  const add = (list) => { for (const c of list || []) if (c?.provider && c?.model) s.add(`${c.provider}::${c.model}`); };
+  for (const g of Object.values(GROUPS || {})) add(g.candidates);
+  add(VISION_CANDIDATES); add(EMBEDDING_CANDIDATES); add(AUDIO_CANDIDATES); add(TTS_CANDIDATES);
+  return s;
+})();
 const sessionPins = new Map(); // sessionKey -> { provider, model, slotIndex, expiresAt }
 const modelPerf = new Map(); // "provider::model" -> { samples, ewmaLatencyMs, ewmaSuccess }
 
@@ -786,6 +797,7 @@ export function isModelDead(provider, model) {
   }
   const liveList = dynamicCatalog.liveProviderModels?.[provider];
   if (Array.isArray(liveList) && liveList.length > 0) {
+    if (CURATED_MODEL_KEYS.has(k)) return false; // curated config always wins over discovery pruning
     // Only prune if provider explicitly returned a model catalog and this model is absent
     return !liveList.includes(model);
   }

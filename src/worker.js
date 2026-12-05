@@ -611,10 +611,14 @@ async function handleChat(request, env, ctx, forcedGroup = null) {
     return jsonResponse({
       error: {
         message: result.error,
-        type: 'gateway_upstream_unavailable',
-        param: null,
-        code: 'upstream_unavailable',
+        // Propagate router-classified errors (e.g. context_length_exceeded)
+        // instead of masking every failure as upstream_unavailable: clients
+        // compact on code=context_length_exceeded but retry blindly on 503.
+        type: result.type || 'gateway_upstream_unavailable',
+        param: result.param ?? null,
+        code: result.code || 'upstream_unavailable',
         group: result.group,
+        ...(result.min_context_needed ? { min_context_needed: result.min_context_needed } : {}),
         attempts: result.attempts
       }
     }, result.status || 503);
@@ -705,8 +709,9 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
     return jsonResponse({
       type: 'error',
       error: {
-        type: 'api_error',
+        type: result.code === 'context_length_exceeded' ? 'invalid_request_error' : 'api_error',
         message: result.error,
+        ...(result.code ? { code: result.code } : {}),
         attempts: result.attempts
       }
     }, result.status || 503);
@@ -779,7 +784,7 @@ async function handleResponses(request, env, ctx) {
     beatSubsystem('chat_router', { ok: false, error: result.error });
     recordTelemetry(env, ctx, { group: result.group, ok: false });
     return jsonResponse({
-      error: { message: result.error, type: 'gateway_upstream_unavailable', param: null, code: 'upstream_unavailable', attempts: result.attempts }
+      error: { message: result.error, type: result.type || 'gateway_upstream_unavailable', param: result.param ?? null, code: result.code || 'upstream_unavailable', ...(result.min_context_needed ? { min_context_needed: result.min_context_needed } : {}), attempts: result.attempts }
     }, result.status || 503);
   }
   beatSubsystem('chat_router', { ok: true, latencyMs: result.latencyMs });

@@ -41,6 +41,7 @@ import { applyLoopGuard, scrubPayloadSecrets } from './guardrails.js';
 import { emitAlert } from './alerts.js';
 import {
   applyQuotaSaver,
+  fitPayloadToContext,
   recordQuotaUsage,
   recordAnalytics,
   recordBudgetUsage,
@@ -436,9 +437,23 @@ export async function routeChatCompletion({
       const candMaxCtx = getModelMaxContext(cand.provider, cand.model);
       const maxSafeOut = Math.max(512, candMaxCtx - Math.min(intent.estimatedTokens + 256, Math.floor(candMaxCtx * 0.75)));
       const reqMaxTok = Number(workingPayload.max_tokens || workingPayload.max_completion_tokens || 0);
-      const perCandPayload = (reqMaxTok > maxSafeOut)
+      const clampedPayload = (reqMaxTok > maxSafeOut)
         ? { ...workingPayload, max_tokens: maxSafeOut }
         : workingPayload;
+      // Trim the transcript to this candidate's real window. Without this a
+      // pinned 128k model rejects an oversized payload, the router walks the
+      // whole fallback chain, and the client gets a different model or a dead
+      // socket instead of an answer.
+      const perCandPayload = fitPayloadToContext(clampedPayload, candMaxCtx, { keepTail: 10 });
+      if (perCandPayload._contextFitted) {
+        attempts.push({
+          provider: cand.provider,
+          model: cand.model,
+          recovery: 'context_fit',
+          droppedTurns: perCandPayload._contextDroppedTurns || 0,
+          contextLimit: candMaxCtx
+        });
+      }
       try {
         let res = await callChatProvider({
           env,
@@ -480,6 +495,7 @@ export async function routeChatCompletion({
           if (!workingPayload._stripOptional || allowPolyfillRetry) {
             workingPayload = {
               ...workingPayload,
+              messages: perCandPayload.messages,
               _stripOptional: true,
               ...(allowPolyfillRetry ? { _polyfillTools: true } : {})
             };
@@ -514,7 +530,7 @@ export async function routeChatCompletion({
           if (needsLenRecovery) {
             const bumped = Math.min(Math.max(Number(perCandPayload.max_tokens || 0) * 4, 2048), 8192);
             attempts.push({ provider: cand.provider, model: cand.model, recovery: 'length_truncation_retry', from: perCandPayload.max_tokens, to: bumped });
-            workingPayload = { ...workingPayload, max_tokens: bumped, _tokenRetry: true };
+            workingPayload = { ...workingPayload, messages: perCandPayload.messages, max_tokens: bumped, _tokenRetry: true };
             const retryCtrl2 = new AbortController();
             const retryTimer2 = setTimeout(() => retryCtrl2.abort(), candTimeout);
             const retryStart2 = Date.now();
@@ -667,6 +683,30 @@ export async function routeChatCompletion({
         break;
       }
     }
+  }
+
+  // If every real attempt failed on context length, say so explicitly. A
+  // generic 503 makes clients retry the same oversized payload forever (or
+  // kill the socket mid-compaction) instead of trimming and compacting.
+  // Informational entries (context_fit / length_truncation_retry) are logged
+  // before the provider call they describe, so they must not count as
+  // failures here — otherwise a fitted payload that still overflowed the
+  // provider's real window would slip back to the generic 503.
+  const infoRecoveries = new Set(['context_fit', 'length_truncation_retry']);
+  const failureAttempts = attempts.filter(a => !a.skipped && !infoRecoveries.has(a.recovery));
+  const contextOnly = failureAttempts.length > 0 && failureAttempts.every(a => a.recovery === 'skip_small_context');
+  if (contextOnly) {
+    return {
+      ok: false,
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'context_length_exceeded',
+      param: 'messages',
+      group,
+      error: `Request does not fit any available model context window (needs about ${minContextNeeded || 'unknown'} tokens). Trim the conversation or choose a longer-context model.`,
+      min_context_needed: minContextNeeded || undefined,
+      attempts
+    };
   }
 
   return {

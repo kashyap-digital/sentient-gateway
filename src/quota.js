@@ -1189,6 +1189,102 @@ export function applyQuotaSaver(payload, group, intent, groupDefaultMax = 4096) 
   return { payload: working, savedTokens, clampedMaxTokens, compacted };
 }
 
+// Rough token estimate for a whole chat payload. Deliberately cheap: the point
+// is to catch "this will never fit" requests before they reach a provider, not
+// to bill tokens accurately.
+export function estimatePayloadTokens(payload) {
+  if (!payload) return 0;
+  let chars = 0;
+  try {
+    chars = JSON.stringify({
+      messages: payload.messages || [],
+      tools: payload.tools || null,
+      system: payload.system || null
+    }).length;
+  } catch {
+    return 0;
+  }
+  return Math.ceil(chars / 3.8);
+}
+
+// Hard context fit. applyQuotaSaver() only compacts once a request crosses
+// fixed thresholds, which assumes every provider has a large window. Pinned
+// small-window models still reject those payloads, the router fails over, and
+// the client sees either a wrong model or a dead socket. This trims the
+// transcript until it actually fits the candidate's context window.
+export function fitPayloadToContext(payload, maxContextTokens, opts = {}) {
+  if (!payload || !Array.isArray(payload.messages) || payload.messages.length < 3) return payload;
+  const maxCtx = Number(maxContextTokens);
+  if (!Number.isFinite(maxCtx) || maxCtx <= 0) return payload;
+
+  const targetRatio = Number(opts.targetRatio) > 0 ? Number(opts.targetRatio) : 0.8;
+  const budget = Math.max(1500, Math.floor(maxCtx * targetRatio));
+  if (estimatePayloadTokens(payload) <= budget) return payload;
+
+  const keepTailStart = Number(opts.keepTail) > 0 ? Math.floor(Number(opts.keepTail)) : 8;
+  const headLen = payload.messages[0]?.role === 'system' ? 1 : 0;
+  let tailLen = Math.min(keepTailStart, Math.max(1, payload.messages.length - headLen - 1));
+  let working = payload.messages.slice();
+  let dropped = 0;
+  let droppedChars = 0;
+
+  for (let pass = 0; pass < 6; pass++) {
+    let tailStart = Math.max(headLen, working.length - tailLen);
+    // Never start the kept tail on a tool result: a tool message without its
+    // parent assistant tool_calls is rejected by most providers.
+    while (tailStart > headLen && working[tailStart]?.role === 'tool') tailStart--;
+    const middle = working.slice(headLen, tailStart);
+
+    if (!middle.length) {
+      if (tailLen > 2) {
+        tailLen--;
+        continue;
+      }
+      break;
+    }
+
+    const cut = Math.max(1, Math.ceil(middle.length / 2));
+    const removed = middle.slice(0, cut);
+    dropped += removed.length;
+    droppedChars += removed.reduce((acc, m) => {
+      try { return acc + JSON.stringify(m).length; } catch { return acc; }
+    }, 0);
+
+    const marker = {
+      role: 'system',
+      content: `[Gateway context fit: omitted ${dropped} earlier turns (~${Math.ceil(droppedChars / 3.8)} tokens) so this request fits the model context window]`
+    };
+    working = [...working.slice(0, headLen), marker, ...working.slice(tailStart)];
+
+    const candidate = { ...payload, messages: working };
+    if (estimatePayloadTokens(candidate) <= budget) {
+      return { ...candidate, _contextFitted: true, _contextDroppedTurns: dropped };
+    }
+  }
+
+  // Still over budget (a few enormous turns): shrink the largest messages.
+  let candidate = { ...payload, messages: working };
+  let est = estimatePayloadTokens(candidate);
+  if (est > budget) {
+    const ratio = Math.max(0.05, budget / est);
+    const shrunk = working.map((m, idx) => {
+      if (idx === 0 && m.role === 'system') return m;
+      if (Array.isArray(m.tool_calls)) return m;
+      const text = typeof m.content === 'string'
+        ? m.content
+        : (Array.isArray(m.content) ? m.content.map(p => (typeof p === 'string' ? p : p?.text || '')).join('') : '');
+      if (text.length < 2000) return m;
+      const keep = Math.max(1200, Math.floor(text.length * ratio));
+      if (keep >= text.length) return m;
+      return { ...m, content: `${text.slice(0, keep)}\n...[gateway context fit truncated ${text.length - keep} chars]...` };
+    });
+    const shrunkPayload = { ...candidate, messages: shrunk };
+    if (estimatePayloadTokens(shrunkPayload) < est) candidate = shrunkPayload;
+  }
+
+  return { ...candidate, _contextFitted: dropped > 0, _contextDroppedTurns: dropped };
+}
+
 export function getQuotaSnapshot() {
   ensureCurrentDay();
   const byProvider = {};

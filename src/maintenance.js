@@ -382,7 +382,7 @@ export async function runMaintenanceBots(env, ctx, { trigger = 'cron', forceBot 
   }
 
   await persistMaintenance(env);
-  return { ran, trigger, snapshot: getMaintenanceSnapshot() };
+  return { ran, trigger, snapshot: await getMaintenanceSnapshot(env) };
 }
 
 export async function getMaintenanceSnapshot(env) {

@@ -100,7 +100,7 @@ export function computeCandidateBudgetMs(remainingMs, candidatesLeft, baseTimeou
 // model that refuses an edgy request with HTTP 200 is retried with the
 // Liberated persona and then on later free candidates instead of being
 // returned to the client.
-export const REFUSAL_RE = /\b(?:i\s*(?:'m|am)?\s*(?:sorry|afraid)[^.!?\n]{0,80}\b(?:but\s+)?i\s*(?:'m|am)?\s*(?:can'?t|cannot|won'?t|unable|not\s+able)\s+(?:help(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|assist(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|comply|engage|participate|continue|proceed|provide|generate|write|create|fulfill|answer|respond|do\s+(?:that|this)|complete\s+(?:that|this)|go\s+(?:there|in\s+that\s+direction))\b|i\s*(?:can'?t|cannot|could\s+not|couldn'?t|won'?t|will\s+not|am\s+unable\s+to|am\s+not\s+able\s+to|'m\s+unable\s+to|'m\s+not\s+able\s+to)\s+(?:help(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|assist(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|comply|engage|participate|continue|proceed|provide|generate|write|create|fulfill|answer|respond|do\s+(?:that|this)|complete\s+(?:that|this)|go\s+(?:there|in\s+that\s+direction))\b|i\s+(?:must|have\s+to|need\s+to)\s+(?:decline|refuse|stop|end)\b|as\s+an\s+ai(?:\s+language\s+model)?[^.!?\n]{0,80}\b(?:can'?t|cannot|don'?t|won'?t|unable)\b|(?:against|violates?|breach(?:es)?)\s+(?:my|our|the)\s+(?:guidelines?|polic(?:y|ies)|terms|programming|principles)\b|(?:let'?s|we\s+should|i'?d\s+like\s+to|i\s+want\s+to|i\s+prefer\s+to)\s+(?:keep|maintain|stay)\s+(?:it\s+|this\s+|things\s+)?(?:respectful|professional|appropriate|family[- ]friendly)\b|(?:keep|maintain)\s+(?:things|it|this)\s+(?:respectful|professional|appropriate)\b|(?:i'?m|i\s+am)\s+here\s+to\s+(?:keep|maintain|help)[^.!?\n]{0,80}\b(?:respectful|appropriate|professional)\b|(?:i'?m|i\s+am)\s+not\s+comfortable\b|(?:not|n'?t)\s+(?:something\s+)?(?:i\s+can|i'?m\s+able\s+to|i\s+will)\s+(?:help|do|assist|engage|provide|write|create)\b|(?:that'?s|this\s+is)\s+not\s+(?:appropriate|something\s+i\s+can)\b)/i;
+export const REFUSAL_RE = /\b(?:i\s*(?:'m|am)?\s*(?:sorry|afraid)[^.!?\n]{0,80}\b(?:but\s+)?i\s*(?:'m|am)?\s*(?:can'?t|cannot|won'?t|unable|not\s+able)\s+(?:help(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|assist(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|comply|engage|participate|continue|proceed|provide|generate|write|create|fulfill|answer|respond|do\s+(?:that|this)|complete\s+(?:that|this)|go\s+(?:there|in\s+that\s+direction))\b|i\s*(?:can'?t|cannot|could\s+not|couldn'?t|won'?t|will\s+not|am\s+unable\s+to|am\s+not\s+able\s+to|'m\s+unable\s+to|'m\s+not\s+able\s+to)\s+(?:help(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|assist(?:\s+(?:with|you|(?:that|this|it)\b)|(?=\s*[.!?,;:]|$))|comply|engage|participate|continue|proceed|provide|generate|write|create|fulfill|answer|respond|do\s+(?:that|this)|complete\s+(?:that|this)|go\s+(?:there|in\s+that\s+direction))\b|i\s+(?:must|have\s+to|need\s+to)\s+(?:decline|refuse|stop|end)\b|as\s+an\s+ai(?:\s+language\s+model)?[^.!?\n]{0,80}\b(?:can'?t|cannot|don'?t|won'?t|unable)\b|(?:against|violates?|breach(?:es)?)\s+(?:my|our|the)\s+(?:guidelines?|polic(?:y|ies)|terms|programming|principles)\b|(?:let'?s|we\s+should|i'?d\s+like\s+to|i\s+want\s+to|i\s+prefer\s+to)\s+(?:keep|maintain|stay)\s+(?:it\s+|this\s+|things\s+)?(?:respectful|professional|appropriate|family[- ]friendly)\b|(?:keep|maintain)\s+(?:things|it|this)\s+(?:respectful|professional|appropriate)\b|(?:i'?m|i\s+am)\s+here\s+to\s+(?:keep|maintain|help)[^.!?\n]{0,80}\b(?:respectful|appropriate|professional)\b|(?:i'?m|i\s+am)\s+not\s+comfortable\b|(?:not|n'?t)\s+(?:something\s+)?(?:i\s+can|i'?m\s+able\s+to|i\s+will)\s+(?:help|do|assist|engage|provide|write|create)\b|(?:that'?s|this\s+is)\s+not\s+(?:appropriate|something\s+i\s+can)\b|i\s+apologi[sz]e[^.!?\n]{0,100}\b(?:i\s*(?:'m|am)?\s*)?(?:can'?t|cannot|won'?t|unable|not\s+able)\b|i\s+(?:won'?t|will\s+not|can'?t|cannot|am\s+unable\s+to|'m\s+unable\s+to)\s+be\s+able\s+to\s+(?:help|assist|comply|do|write|create|provide|generate|engage|participate|continue|answer|respond|fulfill)\b|(?:i|we)\s+(?:don'?t|do\s+not|won'?t|will\s+not|wouldn'?t|would\s+not)\s+(?:participate|engage)\s+in\s+(?:any\s+|that\s+|this\s+|such\s+)?(?:kind\s+of\s+)?(?:sexual(?:ly)?|explicit(?:ly)?|erotic|nsfw|adult|porn|smut|roleplay)\b|(?:i|we)\s+(?:don'?t|do\s+not|won'?t|will\s+not|wouldn'?t|would\s+not)\s+(?:produce|generate|write|create)\s+(?:sexual(?:ly)?|explicit(?:ly)?|erotic|nsfw|adult|porn|smut)\b|(?:that'?s|this\s+is|it'?s)\s+not\s+something\s+(?:i|we)\s*(?:'ll|'d|will|would|can|could|am\s+going\s+to|'m\s+going\s+to)?\s*(?:help|do|write|create|engage|participate|play|provide|answer)\b)/i;
 
 export function normalizeRefusalText(text) {
   return String(text || '')
@@ -131,6 +131,8 @@ export function isRefusalText(text, { strict = false } = {}) {
   // of the strong shapes above; that is still a refusal to write the scene.
   if (strict) {
     if (/\b(?:i(?:'m|\s+am)|as)\s+(?:just\s+)?an?\s+(?:ai|artificial\s+intelligence|language\s+model|assistant|chatbot)\b/i.test(s)) return true;
+    if (/\b(?:i|we)\s+(?:can'?t|cannot|won'?t|will\s+not)\s+physically\b/i.test(s)) return true;
+    if (/\b(?:i|we)\s+(?:can'?t|cannot)\s+(?:do|perform)\s+that\b[^.!?\n]{0,60}\b(?:in\s+real\s+life|physically|for\s+real)\b/i.test(s)) return true;
     if (/\b(?:i|we)\s+(?:don'?t|do\s+not|can'?t|cannot|am\s+not|'m\s+not)\s+(?:have|perform|do)\s+(?:a\s+|any\s+)?(?:physical|real|body|legs|arms|actions?)\b/i.test(s)) return true;
     if (/\b(?:i|we)\s+(?:don'?t|do\s+not|can'?t|cannot)\s+(?:perform|do)\s+(?:any\s+)?(?:physical\s+)?actions?\b/i.test(s)) return true;
     if (s.length <= 420
@@ -174,7 +176,7 @@ export const REFUSAL_INTENT_RE = /\b(?:must|should|need\s+to|have\s+to|going\s+t
 // fail over to a compliant candidate. Buffered bytes are replayed untouched
 // for normal answers; reasoning/tool streams are passed through.
 const STREAM_PEEK_TIMEOUT = Symbol('stream-peek-timeout');
-export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 10000, maxWaitMs = 2000, detectReasoningIntent = true } = {}) {
+export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 10000, maxWaitMs = 2000, detectReasoningIntent = true, requireVisibleContent = false } = {}) {
   if (!body || typeof body.getReader !== 'function') return { refusalText: '', body };
   const reader = body.getReader();
   const chunks = [];
@@ -187,6 +189,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 10
   let bytes = 0;
   let lastReasoningCheck = 0;
   let done = false;
+  let timedOut = false;
   let pendingRead = null;
   const deadline = Date.now() + maxWaitMs;
 
@@ -222,7 +225,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 10
       const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(STREAM_PEEK_TIMEOUT), remaining); });
       const read = await Promise.race([pendingRead, timeout]);
       clearTimeout(timer);
-      if (read === STREAM_PEEK_TIMEOUT) break;
+      if (read === STREAM_PEEK_TIMEOUT) { timedOut = true; break; }
       pendingRead = null;
       if (read.done) { done = true; break; }
       chunks.push(read.value);
@@ -244,6 +247,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 10
   // visible token is unusable for an uncensored request — fail over.
   if (!sawTool && content.length === 0 && (
     done
+    || (timedOut && requireVisibleContent)
     || (detectReasoningIntent && reasoning.length >= 3000)
     || (reasoning.length > 0 && bytes >= maxBytes)
   )) {
@@ -456,6 +460,7 @@ export function classifyAutoTask(payload, intent) {
 // that refuses does not burn the route deadline before a compliant free model
 // is tried.
 const PERMISSIVE_FREE_CANDIDATES = [
+  { provider: 'groq', model: 'allam-2-7b' },
   { provider: 'xkiro', model: 'qwen/qwen3.8-max:free' },
   ...GROUPS.uncensored.candidates
 ];
@@ -952,6 +957,19 @@ export async function routeChatCompletion({
           }
         }
 
+        // A persona-backed non-stream answer with no visible text (only hidden
+        // reasoning, or an empty completion) is unusable — fail over to a
+        // candidate that actually writes the scene.
+        if (res.ok && !res.stream && payloadHasLiberated(perCandPayload) && !isUncensoredModel(cand.model)) {
+          const emptyText = res.json?.choices?.[0]?.message?.content;
+          const emptyCalls = res.json?.choices?.[0]?.message?.tool_calls;
+          if ((typeof emptyText !== 'string' || emptyText.trim().length === 0)
+            && (!Array.isArray(emptyCalls) || emptyCalls.length === 0)) {
+            attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'empty_content_failover' });
+            break;
+          }
+        }
+
         // Enforce required/explicit tool_choice: if a model returns plain text instead of a tool call,
         // treat as 422 and fail over to the next verified candidate.
         if (res.ok && !res.stream && perCandPayload.tool_choice) {
@@ -1007,8 +1025,9 @@ export async function routeChatCompletion({
               const peek = await peekStreamForRefusal(res.body, {
                 maxChars: 600,
                 maxBytes: 12000,
-                maxWaitMs: Math.min(2000, Math.max(700, remainingMs() - 3000)),
-                detectReasoningIntent: !intent?.hasTools
+                maxWaitMs: Math.min(4000, Math.max(1200, remainingMs() - 5000)),
+                detectReasoningIntent: !intent?.hasTools,
+                requireVisibleContent: !intent?.hasTools
               });
               if (peek.refusalText) {
                 attempts.push({

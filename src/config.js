@@ -134,6 +134,7 @@ export const GROUPS = {
     candidates: [
       ...UNCENSORED_CANDIDATES,
       { provider: 'groq', model: 'qwen/qwen3.8-27b' },
+      { provider: 'groq', model: 'allam-2-7b' },
       { provider: 'xkiro', model: 'qwen/qwen3.8-max:free' },
       { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free' },
       { provider: 'openrouter', model: 'openrouter/free' }

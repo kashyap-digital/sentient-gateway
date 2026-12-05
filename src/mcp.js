@@ -13,6 +13,7 @@ import {
   rollbackEvolution
 } from './state.js';
 import { listSkills, getSkill, listRemoteMcps } from './skills.js';
+import { webSearch } from './websearch.js';
 import {
   runGatewayAgentLoop,
   listPipelines,
@@ -22,6 +23,19 @@ import {
 } from './agent.js';
 
 const MCP_TOOLS = [
+  {
+    name: 'websearch',
+    description: 'Free keyless web search (no paid API / no HTTP 402). Queries GitHub repositories + DuckDuckGo; returns normalized { title, url, snippet, source } results. Use when a web-search tool is unavailable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query' },
+        limit: { type: 'integer', default: 8, minimum: 1, maximum: 20 },
+        sources: { type: 'array', items: { type: 'string', enum: ['github', 'duckduckgo'] }, description: 'Backends to query; default both.' }
+      },
+      required: ['query']
+    }
+  },
   {
     name: 'gateway_chat',
     description: 'Send a prompt to any Unified AI Gateway group (coding, agent, assistant, text) with automatic failover.',
@@ -236,6 +250,11 @@ export async function handleMCPRequest(request, env, ctx, authCtx, routeChatFn) 
   if (method === 'tools/call') {
     const toolName = params?.name;
     const args = params?.arguments || {};
+
+    if (toolName === 'websearch') {
+      const out = await webSearch(args.query, { limit: args.limit, sources: args.sources });
+      return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
+    }
 
     if (toolName === 'gateway_status') {
       return rpcResult(id, {

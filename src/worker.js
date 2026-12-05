@@ -86,6 +86,7 @@ import {
   routeTTS,
   resolveCandidates
 } from './router.js';
+import { runMaintenanceBots, getMaintenanceSnapshot, applyMaintenanceProposal, dismissMaintenanceProposal } from './maintenance.js';
 import { syncDynamicCatalog, hydrateCatalogFromCache } from './sync.js';
 import { renderDashboardHTML } from './dashboard.js';
 import { executeStructuredJson } from './structured.js';
@@ -1848,6 +1849,34 @@ export default {
           return jsonResponse({ error: { message: err.message } }, 400);
         }
       }
+      if (request.method === 'GET' && path === '/v1/admin/maintenance') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+        return jsonResponse({ ok: true, maintenance: await getMaintenanceSnapshot(env) });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/maintenance/run') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+        let body;
+        try { body = await request.json(); } catch { body = {}; }
+        const bot = ['sentinel', 'catalog', 'tuner', 'supervisor', 'all'].includes(body?.bot) ? body.bot : 'all';
+        const result = await runMaintenanceBots(env, ctx, { trigger: 'admin', forceBot: bot });
+        return jsonResponse({ ok: true, bot, ran: result.ran, maintenance: result.snapshot });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/maintenance/apply') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const out = await applyMaintenanceProposal(env, String(body?.proposalId || ''));
+        if (!out.ok) return jsonResponse({ error: { message: out.error } }, 404);
+        return jsonResponse({ ok: true, proposal: out.proposal });
+      }
+      if (request.method === 'POST' && path === '/v1/admin/maintenance/dismiss') {
+        if (!authCtx.isAdmin) return jsonResponse({ error: { message: 'Admin token required' } }, 403);
+        let body;
+        try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+        const out = await dismissMaintenanceProposal(env, String(body?.proposalId || ''));
+        if (!out.ok) return jsonResponse({ error: { message: out.error } }, 404);
+        return jsonResponse({ ok: true, proposal: out.proposal });
+      }
       if (request.method === 'GET' && path === '/v1/admin/pipelines/runs') {
         const limit = Number(url.searchParams.get('limit')) || 20;
         return jsonResponse({ ok: true, runs: listPipelineRuns(limit) });
@@ -2606,6 +2635,8 @@ export default {
       for (const sched of due.slice(0, 5)) {
         await executeScheduleItem({ env, ctx, sched }).catch(() => {});
       }
+      // 4. Maintenance bots (Sentinel / Catalog Guardian / Router Tuner / Supervisor)
+      await runMaintenanceBots(env, ctx, { trigger: 'cron' }).catch(() => {});
     })());
     // PHASE 2: Check exhaustion alerts and send Telegram notifications
     const alerts = checkExhaustionAlerts();

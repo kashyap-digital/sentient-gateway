@@ -7,7 +7,8 @@ import {
   TTS_CANDIDATES,
   PROVIDER_META,
   getModelMaxContext,
-  modelSupportsReasoning
+  modelSupportsReasoning,
+  looksUncensoredPrompt
 } from './config.js';
 import {
   getStatusSnapshot,
@@ -85,7 +86,8 @@ import {
   routeEmbeddings,
   routeAudioTranscription,
   routeTTS,
-  resolveCandidates
+  resolveCandidates,
+  injectPersonaSystem
 } from './router.js';
 import { runMaintenanceBots, getMaintenanceSnapshot, applyMaintenanceProposal, dismissMaintenanceProposal } from './maintenance.js';
 import { syncDynamicCatalog, hydrateCatalogFromCache } from './sync.js';
@@ -510,7 +512,23 @@ function applySkillToPayload(request, body, forcedGroup) {
   const hasRichClientSystem = clientSysLen > 1200;
 
   const hasOpencodeHdr = Boolean(request.headers.get('x-opencode-session'));
-  const applyKawaii = (reqPersona === 'kawaii' && explicitSkill?.id !== 'kawaii') && (
+
+  // Uncensored-group targeting auto-applies the Liberated persona so even
+  // mainstream fallback models (used when abliterated candidates are
+  // unreachable) are framed permissively for creative work. An explicitly
+  // adult/edgy prompt also turns it on for ANY model — including direct ids
+  // such as groq:openai/gpt-oss-120b — so selecting a model directly does not
+  // silently lose the permissive framing.
+  const modelLower = modelStr.trim().toLowerCase();
+  const uncensoredPrompt = looksUncensoredPrompt(body?.messages);
+  const wantsLiberated = forcedGroup === 'uncensored'
+    || /^(uncensored|heretic|abliterated|abliteration|dolphin|cydonia)$/.test(modelLower)
+    || reqPersona === 'liberated' || reqPersona === 'uncensored' || reqPersona === 'heretic' || reqPersona === 'abliterated'
+    || uncensoredPrompt;
+
+  // The default cute persona must never stack on top of Liberated: two
+  // contradictory system prompts make mainstream models refuse.
+  const applyKawaii = (reqPersona === 'kawaii' && explicitSkill?.id !== 'kawaii' && !wantsLiberated) && (
     Boolean(reqPersonaRaw && reqPersonaRaw.toLowerCase() === 'kawaii') ||
     (!hasTools && !hasOpencodeHdr && !wantsJson && !isShortProbe && !hasRichClientSystem)
   );
@@ -518,17 +536,10 @@ function applySkillToPayload(request, body, forcedGroup) {
   const detectedSkill = (!explicitSkill && pCfg.autoSkills && !hasTools && !hasOpencodeHdr && !wantsJson && !isShortProbe && !hasRichClientSystem)
     ? detectSkill(body.messages)
     : null;
-  const activeSkill = explicitSkill || detectedSkill;
 
-  // Uncensored-group targeting auto-applies the Liberated persona so even
-  // mainstream fallback models (used when abliterated candidates are
-  // unreachable) are framed permissively for creative work.
-  const modelLower = modelStr.trim().toLowerCase();
-  const wantsLiberated = forcedGroup === 'uncensored'
-    || /^(uncensored|heretic|abliterated|abliteration|dolphin|cydonia)$/.test(modelLower)
-    || reqPersona === 'liberated' || reqPersona === 'uncensored' || reqPersona === 'heretic' || reqPersona === 'abliterated';
-  const liberatedSkill = (!activeSkill && wantsLiberated) ? getSkill('liberated') : null;
-  const effectiveSkill = activeSkill || liberatedSkill;
+  const liberatedSkill = (!explicitSkill && wantsLiberated) ? getSkill('liberated') : null;
+  // Explicit skill > auto uncensored persona > detected convenience skill.
+  const effectiveSkill = explicitSkill || liberatedSkill || detectedSkill;
 
   const injectedSys = [];
   if (applyKawaii) {
@@ -548,8 +559,15 @@ function applySkillToPayload(request, body, forcedGroup) {
     ? (forcedGroup || explicitSkill.group)
     : forcedGroup;
 
+  // Persona/skill instructions go AFTER the client's own system/developer
+  // messages so they are the last standing instruction before the user turn.
+  // Prepending them let a client system prompt (e.g. a safety preamble) win.
+  const finalMessages = injectedSys.length
+    ? injectPersonaSystem(body.messages || [], injectedSys.map(s => s.content).join('\n\n'))
+    : (body.messages || []);
+
   return {
-    body: injectedSys.length ? { ...body, model: nextModel, messages: [...injectedSys, ...(body.messages || [])] } : { ...body, model: nextModel },
+    body: { ...body, model: nextModel, messages: finalMessages },
     forcedGroup: nextForcedGroup,
     activeSkill: effectiveSkill?.id || null,
     activePersona: effectiveSkill?.id === 'liberated' ? 'liberated' : ((applyKawaii || explicitSkill?.id === 'kawaii') ? 'kawaii' : 'off')

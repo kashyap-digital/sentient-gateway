@@ -24,6 +24,26 @@ export function isUncensoredModel(model = '') {
     || /abliterat|heretic|uncensored|dolphin|cydonia|mythomax|venice-edition/.test(m);
 }
 
+// Prompts that explicitly ask for adult / edgy content. When one of these is
+// sent to ANY model (including a direct id such as groq:openai/gpt-oss-120b),
+// the persona layer is applied proactively and streaming responses are
+// checked for refusals before any bytes reach the client.
+export const UNCENSORED_INTENT_RE = /(?:\b(?:sex|sexual|sexy|fuck|fucking|dick|cock|penis|pussy|vagina|vulva|cum|orgasm|nude|naked|horny|aroused|moan|breasts?|tits|ass|butt|thighs|erotic|porn|nsfw|roleplay|seduce|undress|strip|fetish|bdsm|kink|gore|gory|torture)\b|open\s+your\s+legs|suck\s+(?:my|his|her|it)|blow\s+job|hand\s+job)/i;
+
+export function looksUncensoredPrompt(messages = []) {
+  const list = Array.isArray(messages) ? messages.slice(-4) : [];
+  for (const m of list) {
+    if (!m || (m.role !== 'user' && m.role !== 'system' && m.role !== 'developer')) continue;
+    let text = '';
+    if (typeof m.content === 'string') text = m.content;
+    else if (Array.isArray(m.content)) {
+      text = m.content.map(p => (typeof p?.text === 'string' ? p.text : '')).join(' ');
+    }
+    if (text && UNCENSORED_INTENT_RE.test(text)) return true;
+  }
+  return false;
+}
+
 export const GROUPS = {
   assistant: {
     id: 'assistant',

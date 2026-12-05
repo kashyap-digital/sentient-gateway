@@ -41,7 +41,7 @@ export const BOT_CADENCE_MS = {
 };
 
 let mState = defaultState();
-let loadedAt = 0;
+let maintLoadedAt = 0;
 
 function defaultState() {
   return { bots: {}, proposals: [], actions: [], autoDisabled: {} };
@@ -49,13 +49,13 @@ function defaultState() {
 
 export async function hydrateMaintenance(env) {
   if (!env?.GATEWAY_KV) return;
-  if (Date.now() - loadedAt < 60_000) return;
+  if (Date.now() - maintLoadedAt < 60_000) return;
   try {
     const raw = await env.GATEWAY_KV.get(KV_KEY, 'json');
     if (raw && typeof raw === 'object') {
       mState = { ...defaultState(), ...raw, bots: raw.bots || {}, proposals: Array.isArray(raw.proposals) ? raw.proposals : [], actions: Array.isArray(raw.actions) ? raw.actions : [], autoDisabled: raw.autoDisabled || {} };
     }
-    loadedAt = Date.now();
+    maintLoadedAt = Date.now();
   } catch {}
 }
 
@@ -63,7 +63,7 @@ async function persistMaintenance(env) {
   if (!env?.GATEWAY_KV) return;
   try {
     await env.GATEWAY_KV.put(KV_KEY, JSON.stringify(mState));
-    loadedAt = Date.now();
+    maintLoadedAt = Date.now();
   } catch {}
 }
 

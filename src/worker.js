@@ -770,6 +770,8 @@ async function handleAnthropicMessages(request, env, ctx, forcedGroup = 'coding'
     ...(result.autoTask ? { 'X-Gateway-Auto-Task': result.autoTask, 'X-Gateway-Auto-Reason': result.autoReason || '' } : {}),
     'X-Gateway-Sticky': result.stickyHit ? 'HIT' : 'MISS',
     'X-Gateway-Est-Tokens': String(result.intent?.estimatedTokens || 0),
+    'X-Gateway-Skill': skilled.activeSkill || 'none',
+    'X-Gateway-Persona': skilled.activePersona || 'off',
     ...CORS_HEADERS
   };
 

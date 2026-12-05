@@ -9,6 +9,9 @@
 //   • Microsoft Bing: keyless RSS search (https://www.bing.com/search?format=rss)
 //     OR Bing Web Search API v7 when a key is configured
 //     (env.BING_SEARCH_API_KEY / env.BING_API_KEY; Ocp-Apim-Subscription-Key).
+//   • SearXNG metasearch: GET <SEARXNG_URL>/search?q=…&format=json; no key needed,
+//     but the instance must enable JSON output. Set env.SEARXNG_URL / env.SEARXNG_BASE_URL
+//     (or `searxngUrl`); otherwise `searxng` returns [] and other backends fill in.
 // Results are normalized to { title, url, snippet, source }.
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 SentientGateway/1.0';
@@ -113,6 +116,23 @@ async function ddgHtmlSearch(query, limit) {
   return results;
 }
 
+// SearXNG metasearch. SearXNG is self-hostable / instance-based; no API key,
+// but the instance must allow `format=json`. `baseUrl` can be passed explicitly
+// or via env.SEARXNG_URL / env.SEARXNG_BASE_URL.
+async function searxngSearch(query, limit, baseUrl) {
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return [];
+  const url = `${base}/search?q=${encodeURIComponent(query)}&format=json&categories=general&safesearch=0&language=en`;
+  const j = await fetchJson(url, 9000, { 'Accept': 'application/json' });
+  const items = Array.isArray(j?.results) ? j.results : [];
+  return items.map(r => ({
+    title: stripTags(r.title || r.pretty_url || r.url || '').slice(0, 200),
+    url: r.url || r.link || '',
+    snippet: stripTags(r.content || r.snippet || r.abstract || '').slice(0, 300),
+    source: 'searxng'
+  })).filter(r => r.url).slice(0, limit);
+}
+
 function stripXml(s) {
   return stripTags(String(s || '').replace(/<!\[CDATA\[/g, '').replace(/\]\]>/g, ''));
 }
@@ -169,14 +189,16 @@ function dedupe(results) {
 // Main entry. `sources` can restrict backends; default runs all in parallel.
 // `bingApiKey` (or env.BING_SEARCH_API_KEY / env.BING_API_KEY) enables Bing API v7;
 // otherwise `bing` uses keyless Bing RSS.
-export async function webSearch(query, { limit = 8, sources = ['github', 'duckduckgo', 'bing'], bingApiKey = null } = {}, env = null) {
+export async function webSearch(query, { limit = 8, sources = ['searxng', 'github', 'duckduckgo', 'bing'], bingApiKey = null, searxngUrl = null } = {}, env = null) {
   const q = String(query || '').trim();
   if (!q) return { query: q, results: [], sourcesTried: [], note: 'empty query' };
   const lim = Math.max(1, Math.min(20, Number(limit) || 8));
   const wantGh = sources.includes('github');
   const wantDdg = sources.includes('duckduckgo');
   const wantBing = sources.includes('bing');
+  const wantSearxng = sources.includes('searxng');
   const bingKey = bingApiKey || env?.BING_SEARCH_API_KEY || env?.BING_API_KEY || null;
+  const searxBase = searxngUrl || env?.SEARXNG_URL || env?.SEARXNG_BASE_URL || null;
   const tasks = [];
   if (wantGh) tasks.push(githubRepoSearch(q, lim).catch(() => []));
   if (wantDdg) {
@@ -184,6 +206,7 @@ export async function webSearch(query, { limit = 8, sources = ['github', 'duckdu
     tasks.push(ddgHtmlSearch(q, lim).catch(() => []));
   }
   if (wantBing) tasks.push(bingSearch(q, lim, bingKey).catch(() => []));
+  if (wantSearxng) tasks.push(searxngSearch(q, lim, searxBase).catch(() => []));
   const settled = await Promise.allSettled(tasks);
   let results = [];
   for (const s of settled) if (s.status === 'fulfilled') results.push(...s.value);
@@ -191,7 +214,7 @@ export async function webSearch(query, { limit = 8, sources = ['github', 'duckdu
   return {
     query: q,
     results,
-    sourcesTried: [...(wantGh ? ['github'] : []), ...(wantDdg ? ['duckduckgo'] : []), ...(wantBing ? ['bing'] : [])],
+    sourcesTried: [...(wantGh ? ['github'] : []), ...(wantDdg ? ['duckduckgo'] : []), ...(wantBing ? ['bing'] : []), ...(wantSearxng ? ['searxng'] : [])],
     count: results.length
   };
 }

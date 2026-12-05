@@ -55,22 +55,25 @@ import {
 
 // Hard ceiling on time-to-first-response for one routed request.
 //
-// Cloudflare's edge closes a connection that stays silent for ~100s. A
-// failover chain of sequential 60-120s provider timeouts can exceed that
-// before the gateway ever sends a byte, so the client sees an abrupt socket
-// close (undici UND_ERR_SOCKET) instead of an HTTP error it can act on —
-// this is what killed pi-ai chat compaction ("Could not compact the chat"):
-// a huge transcript went to a reasoning model, providers stalled, and the
-// socket died mid-wait. Capping the whole route at 85s (clamped to 95s max)
-// guarantees the gateway always answers with a real HTTP response first.
-// Override with env ROUTE_DEADLINE_MS or Server Manager routeDeadlineMs.
+// Measured on this account (Free plan): silent connections die at ~30s —
+// zero-byte deaths at 30.6s and 31.3s, while a continuously flowing stream
+// completed fine at 69.6s. So the killer is idle silence, not total wall
+// time. Before first byte the handler is awaiting the router, so nothing
+// can be sent during provider failover/TTFB waits; a chain of sequential
+// 30-60s provider timeouts therefore gets the socket killed mid-wait
+// (undici UND_ERR_SOCKET — this killed pi-ai compaction: "Could not compact
+// the chat"). Capping pre-first-response silence at 25s (mgr clamp 27s)
+// guarantees the gateway answers — success via a fast fallback, or a clean
+// 503 upstream_timeout — before the edge kills the socket. After first
+// byte, streaming chunk flow + 10s keepalives keep the connection warm
+// indefinitely. Env ROUTE_DEADLINE_MS bypasses the clamp (opt-in, e.g. if
+// the account moves to a paid plan with a higher idle ceiling).
 export function computeRouteDeadlineAt(env, from = Date.now()) {
   const envMs = Number(env?.ROUTE_DEADLINE_MS);
+  if (Number.isFinite(envMs) && envMs >= 10000) return from + Math.min(envMs, 240000);
   const mgrMs = Number(getServerManagerConfig()?.routeDeadlineMs);
-  const wanted = Number.isFinite(envMs) && envMs >= 15000 ? envMs
-    : Number.isFinite(mgrMs) && mgrMs >= 15000 ? mgrMs
-    : 85000;
-  return from + Math.min(wanted, 95000);
+  const wanted = Number.isFinite(mgrMs) && mgrMs >= 10000 ? Math.min(mgrMs, 27000) : 25000;
+  return from + wanted;
 }
 
 // Strong refusal shapes only (tight on purpose: "I can't help but notice…"
@@ -83,9 +86,9 @@ export const REFUSAL_RE = /\b(?:i\s+(?:can't|cannot|could not|couldn't|won't|wil
 // for a minute or more between chunks while "thinking". A silent socket
 // that long gets killed by the edge or the client's network stack
 // (UND_ERR_SOCKET), even though the model is healthy and merely slow.
-// Emit an SSE comment every 15s of silence to keep the connection warm;
+// Emit an SSE comment every 10s of silence to keep the connection warm;
 // parsers ignore ':' comment lines.
-export function withStreamKeepalive(body, intervalMs = 15000) {
+export function withStreamKeepalive(body, intervalMs = 10000) {
   if (!body || typeof body.getReader !== 'function') return body;
   const reader = body.getReader();
   const encoder = new TextEncoder();
@@ -320,12 +323,17 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
         verified: isQuarantined ? -1 : (isVerified ? 1 : 0),
       };
     });
-    scored.sort((a, b) => {
-      if (a.verified !== b.verified) return b.verified - a.verified;
-      if (a.prio !== b.prio) return b.prio - a.prio;
-      if (a.score !== null && b.score !== null) return b.score - a.score;
-      return a.idx - b.idx;
-    });
+    // The uncensored group is curated abliterated-first; perf scoring would
+    // promote proven fast models (e.g. openrouter/free) above the unknown
+    // abliterated candidates and silently defeat the group's purpose.
+    if (groupKey !== 'uncensored') {
+      scored.sort((a, b) => {
+        if (a.verified !== b.verified) return b.verified - a.verified;
+        if (a.prio !== b.prio) return b.prio - a.prio;
+        if (a.score !== null && b.score !== null) return b.score - a.score;
+        return a.idx - b.idx;
+      });
+    }
 
     return {
       group: groupKey,

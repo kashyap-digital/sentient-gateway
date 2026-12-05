@@ -407,6 +407,45 @@ export function classifyAutoTask(payload, intent) {
   return { group: 'assistant', reason: 'general_assistant' };
 }
 
+// Free models that reliably follow the Liberated persona. Prepended (or
+// inserted right after a pinned direct model) whenever the request carries the
+// uncensored persona or reads as adult/edgy content, so a safety-heavy model
+// that refuses does not burn the route deadline before a compliant free model
+// is tried.
+const PERMISSIVE_FREE_CANDIDATES = [
+  { provider: 'xkiro', model: 'qwen/qwen3.8-max:free' },
+  ...GROUPS.uncensored.candidates
+];
+
+function wantsPermissiveRouting(payload) {
+  return payloadHasLiberated(payload) || looksUncensoredPrompt(payload?.messages);
+}
+
+function prependPermissiveCandidates(candidates) {
+  const extra = [];
+  for (const c of PERMISSIVE_FREE_CANDIDATES) {
+    if (!candidates.some(x => x.provider === c.provider && x.model === c.model)
+      && !extra.some(x => x.provider === c.provider && x.model === c.model)) {
+      extra.push(c);
+    }
+  }
+  return [...extra, ...candidates];
+}
+
+function insertPermissiveAfterFirst(candidates) {
+  if (!candidates.length) return prependPermissiveCandidates(candidates);
+  const seen = new Set();
+  const unique = [];
+  for (const c of candidates) {
+    const key = `${c.provider}:${c.model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(c);
+  }
+  const [first, ...rest] = unique;
+  return [first, ...prependPermissiveCandidates(rest)];
+}
+
 export function resolveCandidates(requestedModel, forcedGroup = null, intent = null, payloadForAuto = null) {
   const mgr = getServerManagerConfig();
   const disabledSet = new Set(mgr.disabledProviders || []);
@@ -455,6 +494,18 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
       for (const id of dyn.discoveredFreeModels?.openrouter?.slice(0, 2) || []) {
         if (!base.some(c => c.provider === 'openrouter' && c.model === id)) base.push({ provider: 'openrouter', model: id });
       }
+    }
+
+    if (wantsPermissiveRouting(payloadForAuto)) {
+      const extra = [];
+      for (const c of PERMISSIVE_FREE_CANDIDATES) {
+        if (!base.some(x => x.provider === c.provider && x.model === c.model)
+          && !extra.some(x => x.provider === c.provider && x.model === c.model)) {
+          extra.push(c);
+        }
+      }
+      if (base.length) base.splice(1, 0, ...extra);
+      else base.push(...extra);
     }
 
     const enabledBase = disabledSet.size ? base.filter(c => !disabledSet.has(c.provider)) : base;
@@ -511,9 +562,10 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
     const isPaidDirect = prov === 'puter'
       || (prov === 'openrouter' && mod !== 'openrouter/free' && !mod.endsWith(':free'));
     if (PROVIDER_META[prov] && !isPaidDirect) {
+      const directList = [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates.filter(c => !isModelDead(c.provider, c.model))];
       return {
         group: 'direct',
-        candidates: [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates.filter(c => !isModelDead(c.provider, c.model))]
+        candidates: wantsPermissiveRouting(payloadForAuto) ? insertPermissiveAfterFirst(directList) : directList
       };
     }
   }
@@ -523,9 +575,10 @@ export function resolveCandidates(requestedModel, forcedGroup = null, intent = n
     const prov = raw.slice(0, slashIdx);
     const mod = raw.slice(slashIdx + 1);
     if (PROVIDER_META[prov] && prov !== 'openrouter' && prov !== 'puter') {
+      const directList = [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates];
       return {
         group: 'direct',
-        candidates: [{ provider: prov, model: mod }, ...GROUPS.assistant.candidates]
+        candidates: wantsPermissiveRouting(payloadForAuto) ? insertPermissiveAfterFirst(directList) : directList
       };
     }
   }
@@ -809,8 +862,17 @@ export async function routeChatCompletion({
           const refusalText = res.json?.choices?.[0]?.message?.content;
           if (typeof refusalText === 'string' && refusalText.length > 0 && isRefusalText(refusalText)) {
             const hasUncensoredLater = cappedCandidates.slice(candIdx + 1).some(c => isUncensoredModel(c.model));
-            if (hasUncensoredLater) {
-              attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_failover' });
+            // The worker already injected Liberated for edgy prompts/groups.
+            // Re-sending the same framed request doubles latency on models
+            // with hard-coded safety (gpt-oss) and can burn the route deadline
+            // before a compliant free candidate is reached. Fail over instead.
+            if (hasUncensoredLater || payloadHasLiberated(perCandPayload)) {
+              attempts.push({
+                provider: cand.provider,
+                model: cand.model,
+                status: 200,
+                recovery: hasUncensoredLater ? 'refusal_failover' : 'refusal_failover_framed'
+              });
               break;
             }
             const libPrompt = getSkill('liberated')?.systemPrompt || '';

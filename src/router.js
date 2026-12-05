@@ -11,7 +11,7 @@ import {
   getModelMaxContext,
   getModelMaxInputTokens,
   isVisionModel,
-  UNCENSORED_MODELS
+  isUncensoredModel
 } from './config.js';
 import {
   pickAvailableKeys,
@@ -635,10 +635,10 @@ export async function routeChatCompletion({
         // route, retry there instead of handing the client the refusal.
         // Non-streaming only (mid-stream detection needs buffering);
         // abliterated candidates themselves are exempt from the check.
-        if (res.ok && !res.stream && !UNCENSORED_MODELS.has(cand.model)) {
+        if (res.ok && !res.stream && !isUncensoredModel(cand.model)) {
           const refusalText = res.json?.choices?.[0]?.message?.content;
           if (typeof refusalText === 'string' && refusalText.length > 0 && REFUSAL_RE.test(refusalText)) {
-            const hasUncensoredLater = cappedCandidates.slice(candIdx + 1).some(c => UNCENSORED_MODELS.has(c.model));
+            const hasUncensoredLater = cappedCandidates.slice(candIdx + 1).some(c => isUncensoredModel(c.model));
             if (hasUncensoredLater) {
               attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_failover' });
               break;

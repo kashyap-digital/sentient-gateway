@@ -3,14 +3,26 @@
  * Secrets come from Cloudflare Worker env bindings and optional KV overrides.
  */
 
-// Uncensored / abliterated (Heretic-style) fine-tunes served via OpenRouter.
+// Uncensored / abliterated (Heretic-style) fine-tunes.
 // Abliteration removes the refusal behaviour at the weight level, so these
 // models comply with benign-but-edgy requests that mainstream instruct
 // models refuse. Upstream provider policies still apply at the API layer —
-// this only changes WHICH model weights answer. Dolphin/Cydonia are paid
-// per-token on OpenRouter (~$0.20-0.30 / $0.50-0.90 per 1M in/out); the
-// router's key cooldowns skip them automatically if credits run out.
+// this only changes WHICH model weights answer.
+//
+// Sources (both verified live in this gateway's catalog):
+//  - Puter (Infron catalog): provider-native heretic/abliterated weights,
+//    incl. an "abliteration-ai" line. Needs Puter account credits.
+//  - OpenRouter paid: Dolphin Venice + Cydonia (~$0.20-0.30 / $0.50-0.90 per
+//    1M in/out). Needs OpenRouter credits on the key's account.
+// The router's key cooldowns skip either source automatically while its
+// account balance is empty (402), and the group falls back to
+// openrouter/free last so it never hard-fails.
 export const UNCENSORED_CANDIDATES = [
+  { provider: 'puter', model: 'infron:z-ai/glm-4.7-flash-heretic' },
+  { provider: 'puter', model: 'infron:qwen/qwen3.8-27b-abliterated' },
+  { provider: 'puter', model: 'infron:mistral/mistral-24b-venice-edition' },
+  { provider: 'puter', model: 'infron:abliteration-ai/abliterated-model-large-flash' },
+  { provider: 'puter', model: 'infron:deepseek/deepseek-v4.1-flash-1017-abliterated' },
   { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
   { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
   { provider: 'openrouter', model: 'sao10k/l3-lunaris-8b' },
@@ -18,6 +30,15 @@ export const UNCENSORED_CANDIDATES = [
 ];
 
 export const UNCENSORED_MODELS = new Set(UNCENSORED_CANDIDATES.map(c => c.model));
+
+// Substring-aware check so dynamically-discovered uncensored variants
+// (future puter/openrouter catalog additions) also count for
+// refusal-failover without needing a config edit each time.
+export function isUncensoredModel(model = '') {
+  const m = String(model).toLowerCase();
+  return UNCENSORED_MODELS.has(model)
+    || /abliterat|heretic|uncensored|dolphin|cydonia|mythomax|venice-edition/.test(m);
+}
 
 export const GROUPS = {
   assistant: {
@@ -37,10 +58,12 @@ export const GROUPS = {
       { provider: 'nvidia', model: 'z-ai/glm-5.3-flash' },
       { provider: 'workers_ai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
       { provider: 'pollinations_text', model: 'openai-fast' },
-      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // Uncensored / abliterated fallbacks (Puter Heretic + OpenRouter Dolphin/Cydonia):
       // reached on provider errors and via router refusal-failover.
       { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
       { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
+      { provider: 'puter', model: 'infron:z-ai/glm-4.7-flash-heretic' },
+      { provider: 'puter', model: 'infron:qwen/qwen3.8-27b-abliterated' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'gpt-6-luna' },
       { provider: 'puter', model: 'claude-sonnet-5-5' },
@@ -65,10 +88,12 @@ export const GROUPS = {
       { provider: 'xkiro', model: 'qwen/qwen3.8-max:free' },
       { provider: 'workers_ai', model: '@cf/zai-org/glm-5.3' },
       { provider: 'openrouter', model: 'openrouter/free' },
-      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // Uncensored / abliterated fallbacks (Puter Heretic + OpenRouter Dolphin/Cydonia):
       // reached on provider errors and via router refusal-failover.
       { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
       { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
+      { provider: 'puter', model: 'infron:z-ai/glm-4.7-flash-heretic' },
+      { provider: 'puter', model: 'infron:qwen/qwen3.8-27b-abliterated' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'gpt-6-sol' },
       { provider: 'puter', model: 'grok-4.3' }
@@ -95,10 +120,12 @@ export const GROUPS = {
       { provider: 'nvidia', model: 'z-ai/glm-5.3-flash' },
       { provider: 'workers_ai', model: '@cf/qwen/qwen2.5-coder-32b-instruct' },
       { provider: 'openrouter', model: 'openrouter/free' },
-      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // Uncensored / abliterated fallbacks (Puter Heretic + OpenRouter Dolphin/Cydonia):
       // reached on provider errors and via router refusal-failover.
       { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
       { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
+      { provider: 'puter', model: 'infron:z-ai/glm-4.7-flash-heretic' },
+      { provider: 'puter', model: 'infron:qwen/qwen3.8-27b-abliterated' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'gpt-6-sol' },
       { provider: 'puter', model: 'claude-opus-5' },
@@ -123,10 +150,12 @@ export const GROUPS = {
       { provider: 'workers_ai', model: '@cf/google/gemma-4-26b-a4b-it' },
       { provider: 'gemini', model: 'gemini-3.8-flash' },
       { provider: 'pollinations_text', model: 'openai-fast' },
-      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // Uncensored / abliterated fallbacks (Puter Heretic + OpenRouter Dolphin/Cydonia):
       // reached on provider errors and via router refusal-failover.
       { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
       { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
+      { provider: 'puter', model: 'infron:z-ai/glm-4.7-flash-heretic' },
+      { provider: 'puter', model: 'infron:qwen/qwen3.8-27b-abliterated' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'qwen-flash' },
       { provider: 'puter', model: 'deepseek-v4.1-flash' },
@@ -137,7 +166,7 @@ export const GROUPS = {
   uncensored: {
     id: 'uncensored',
     title: 'Uncensored / Heretic / Abliterated',
-    description: 'Abliterated and uncensored fine-tunes (Dolphin Venice, Cydonia, Lunaris, MythoMax) via OpenRouter. Model-level refusal behaviour removed; upstream provider policy still applies. Falls back to openrouter/free so the group never hard-fails on credit exhaustion.',
+    description: 'Abliterated and uncensored fine-tunes first (Puter Heretic/Abliterated line, then OpenRouter Dolphin Venice/Cydonia/Lunaris/MythoMax). Model-level refusal behaviour removed; upstream provider policy still applies. Falls back to openrouter/free so the group never hard-fails on credit exhaustion.',
     defaultMaxTokens: 4096,
     candidates: [
       ...UNCENSORED_CANDIDATES,
@@ -253,6 +282,11 @@ export const TTS_CANDIDATES = [
 ];
 
 export const WEAK_TOOL_MODELS = new Set([
+  'infron:z-ai/glm-4.7-flash-heretic',
+  'infron:qwen/qwen3.8-27b-abliterated',
+  'infron:mistral/mistral-24b-venice-edition',
+  'infron:abliteration-ai/abliterated-model-large-flash',
+  'infron:deepseek/deepseek-v4.1-flash-1017-abliterated',
   'thedrummer/cydonia-24b-v4.1',
   'sao10k/l3-lunaris-8b',
   'gryphe/mythomax-l2-13b',

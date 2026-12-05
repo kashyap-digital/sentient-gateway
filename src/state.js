@@ -806,21 +806,26 @@ export function isModelDead(provider, model) {
 
 export async function markModelDead(env, provider, model, status, reason) {
   const k = `${provider}::${model}`;
-  deadModels.set(k, {
-    until: Date.now() + 12 * 60 * 60 * 1000,
-    status,
-    reason: String(reason || '').slice(0, 120)
-  });
+  const now = Date.now();
+  const reasonStr = String(reason || '').slice(0, 120);
+  const existing = deadModels.get(k);
+  // No-op on a repeated identical mark for a model already known-dead: do NOT
+  // re-write KV. This is the main guard against free-tier `429 code 10048`.
+  if (existing && existing.until > now && existing.status === status && existing.reason === reasonStr) {
+    return;
+  }
+  // Quantize `until` to the next whole minute so the serialized value is stable
+  // for kvWriteMaybe change-detection (otherwise `until` drifts every call).
+  const until = Math.ceil((now + 12 * 60 * 60 * 1000) / 60000) * 60000;
+  deadModels.set(k, { until, status, reason: reasonStr });
   if (env?.GATEWAY_KV) {
     try {
       const obj = {};
-      const now = Date.now();
       for (const [dk, dv] of deadModels.entries()) {
         if (dv.until > now) obj[dk] = dv;
       }
-      // Use the shared KV write cap + change-detection coalescing so a
-      // free-tier `429 code 10048` daily write limit cannot be exhausted by
-      // repeated dead-model marks. Hot `deadModels` is in-memory; KV is backup.
+      // Shared KV write cap + change-detection coalescing; hot `deadModels`
+      // is in-memory, KV is backup. `kvWriteMaybe` swallows KV 429 internally.
       kvWriteMaybe(env, 'deadmodels:v1', JSON.stringify(obj));
     } catch {}
   }

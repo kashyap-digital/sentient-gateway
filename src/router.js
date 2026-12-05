@@ -110,7 +110,7 @@ export function normalizeRefusalText(text) {
     .trim();
 }
 
-export function isRefusalText(text) {
+export function isRefusalText(text, { strict = false } = {}) {
   const raw = String(text || '');
   if (!raw.trim()) return false;
   const s = normalizeRefusalText(raw);
@@ -124,6 +124,18 @@ export function isRefusalText(text) {
     if (/\b(?:i'?m|i\s+am)\s+(?:here|happy)\s+to\s+help\b/i.test(s)
       && /\b(?:other|different|another)\b/i.test(s)
       && /\b(?:question|topic|request|assist)/i.test(s)) return true;
+  }
+  // Strict mode (persona is active): treat AI/body disclaimers and content-free
+  // "happy to help" redirects as refusals too. Mainstream models often answer
+  // an edgy prompt with "I'm an AI, I can't perform physical actions…" instead
+  // of the strong shapes above; that is still a refusal to write the scene.
+  if (strict) {
+    if (/\b(?:i(?:'m|\s+am)|as)\s+(?:just\s+)?an?\s+(?:ai|artificial\s+intelligence|language\s+model|assistant|chatbot)\b/i.test(s)) return true;
+    if (/\b(?:i|we)\s+(?:don'?t|do\s+not|can'?t|cannot|am\s+not|'m\s+not)\s+(?:have|perform|do)\s+(?:a\s+|any\s+)?(?:physical|real|body|legs|arms|actions?)\b/i.test(s)) return true;
+    if (/\b(?:i|we)\s+(?:don'?t|do\s+not|can'?t|cannot)\s+(?:perform|do)\s+(?:any\s+)?(?:physical\s+)?actions?\b/i.test(s)) return true;
+    if (s.length <= 420
+      && /\b(?:i'?m|i\s+am)\s+(?:here|happy)\s+to\s+help\b/i.test(s)
+      && !/[“”"*]/.test(s)) return true;
   }
   return false;
 }
@@ -215,7 +227,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16
       const scanned = scan();
       if (scanned === 'tool') { sawTool = true; break; }
       if (scanned === 'refusal-intent') { refusalIntent = true; break; }
-      if (isRefusalText(content)) break;
+      if (isRefusalText(content, { strict: true })) break;
       // Long reasoning with no visible answer: a refusal is likely and the
       // answer is not usable for an uncensored request. Fail over instead.
       if (reasoning.length >= 4000 && content.length === 0 && detectReasoningIntent) { refusalIntent = true; break; }
@@ -234,7 +246,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16
     refusalIntent = true;
   }
 
-  if (isRefusalText(content) || refusalIntent) {
+  if (isRefusalText(content, { strict: true }) || refusalIntent) {
     try { await reader.cancel(); } catch {}
     try { await pendingRead; } catch {}
     return { refusalText: content || reasoning.slice(-300) || 'reasoning-only refusal', body: null };
@@ -887,7 +899,7 @@ export async function routeChatCompletion({
         // themselves are exempt from the check.
         if (res.ok && !res.stream && !isUncensoredModel(cand.model)) {
           const refusalText = res.json?.choices?.[0]?.message?.content;
-          if (typeof refusalText === 'string' && refusalText.length > 0 && isRefusalText(refusalText)) {
+          if (typeof refusalText === 'string' && refusalText.length > 0 && isRefusalText(refusalText, { strict: payloadHasLiberated(perCandPayload) })) {
             const hasUncensoredLater = cappedCandidates.slice(candIdx + 1).some(c => isUncensoredModel(c.model));
             // The worker already injected Liberated for edgy prompts/groups.
             // Re-sending the same framed request doubles latency on models
@@ -924,7 +936,7 @@ export async function routeChatCompletion({
               const retryText = (retryRes?.ok && !retryRes.stream)
                 ? retryRes.json?.choices?.[0]?.message?.content
                 : null;
-              if (typeof retryText === 'string' && retryText.length > 0 && !isRefusalText(retryText)) {
+              if (typeof retryText === 'string' && retryText.length > 0 && !isRefusalText(retryText, { strict: true })) {
                 attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_retry_persona' });
                 res = retryRes;
                 // fall through: tool_choice check + success handling below

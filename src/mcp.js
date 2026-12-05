@@ -25,13 +25,13 @@ import {
 const MCP_TOOLS = [
   {
     name: 'websearch',
-    description: 'Free keyless web search (no paid API / no HTTP 402). Queries GitHub repositories + DuckDuckGo; returns normalized { title, url, snippet, source } results. Use when a web-search tool is unavailable.',
+    description: 'Free keyless web search (no paid API / no HTTP 402). Queries GitHub + DuckDuckGo + Microsoft Bing (Bing RSS keyless, or Bing Web Search API v7 with env.BING_SEARCH_API_KEY); returns normalized { title, url, snippet, source }. Use when a web-search tool is unavailable.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search query' },
         limit: { type: 'integer', default: 8, minimum: 1, maximum: 20 },
-        sources: { type: 'array', items: { type: 'string', enum: ['github', 'duckduckgo'] }, description: 'Backends to query; default both.' }
+        sources: { type: 'array', items: { type: 'string', enum: ['github', 'duckduckgo', 'bing'] }, description: 'Backends to query; default all. `bing` uses Microsoft Bing.' }
       },
       required: ['query']
     }
@@ -252,7 +252,7 @@ export async function handleMCPRequest(request, env, ctx, authCtx, routeChatFn) 
     const args = params?.arguments || {};
 
     if (toolName === 'websearch') {
-      const out = await webSearch(args.query, { limit: args.limit, sources: args.sources });
+      const out = await webSearch(args.query, { limit: args.limit, sources: args.sources }, env);
       return rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
     }
 

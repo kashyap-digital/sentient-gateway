@@ -6,6 +6,9 @@
 //   • GitHub repository search via the public REST API
 //   • DuckDuckGo instant-answer JSON
 //   • DuckDuckGo HTML-lite fallback (best-effort scraping)
+//   • Microsoft Bing: keyless RSS search (https://www.bing.com/search?format=rss)
+//     OR Bing Web Search API v7 when a key is configured
+//     (env.BING_SEARCH_API_KEY / env.BING_API_KEY; Ocp-Apim-Subscription-Key).
 // Results are normalized to { title, url, snippet, source }.
 
 const UA = 'Mozilla/5.0 (compatible; SentientGateway/1.0; +https://ai-gateway.shashikantkashyap900.workers.dev)';
@@ -28,11 +31,11 @@ function stripTags(s) {
   return decodeEntities(String(s || '').replace(/<[^>]*>/g, ' '));
 }
 
-async function fetchText(url, timeoutMs = 9000) {
+async function fetchText(url, timeoutMs = 9000, headers = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': '*/*' }, signal: ctrl.signal });
+    const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': '*/*', ...headers }, signal: ctrl.signal });
     if (!r.ok) return null;
     return await r.text();
   } catch {
@@ -42,8 +45,8 @@ async function fetchText(url, timeoutMs = 9000) {
   }
 }
 
-async function fetchJson(url, timeoutMs = 9000) {
-  const txt = await fetchText(url, timeoutMs);
+async function fetchJson(url, timeoutMs = 9000, headers = {}) {
+  const txt = await fetchText(url, timeoutMs, headers);
   if (!txt) return null;
   try { return JSON.parse(txt); } catch { return null; }
 }
@@ -110,6 +113,47 @@ async function ddgHtmlSearch(query, limit) {
   return results;
 }
 
+function stripXml(s) {
+  return stripTags(String(s || '').replace(/<!\[CDATA\[/g, '').replace(/\]\]>/g, ''));
+}
+
+// Microsoft Bing. If `apiKey` is present use Bing Web Search API v7
+// (`Ocp-Apim-Subscription-Key`); otherwise use keyless Bing RSS search.
+async function bingSearch(query, limit, apiKey) {
+  // 1) Official Bing Web Search API v7 (requires Microsoft key; no paid fallback assumed).
+  if (apiKey) {
+    const url = `https://api.bing.microsoft.com/v7.0/search?q=${encodeURIComponent(query)}&count=${limit}&mkt=en-US&responseFilter=Webpages&safeSearch=Off`;
+    const j = await fetchJson(url, 9000, { 'Ocp-Apim-Subscription-Key': apiKey });
+    const pages = Array.isArray(j?.webPages?.value) ? j.webPages.value : [];
+    return pages.map(p => ({
+      title: (p.name || '').slice(0, 200),
+      url: p.url || '',
+      snippet: stripTags(p.snippet || p.description || '').slice(0, 300),
+      source: 'bing'
+    })).filter(r => r.url);
+  }
+
+  // 2) Keyless Bing RSS search.
+  const rssUrl = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&mkt=en-US&setlang=en-US`;
+  const xml = await fetchText(rssUrl);
+  if (!xml) return [];
+  const results = [];
+  const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+  let m;
+  while ((m = itemRe.exec(xml)) && results.length < limit) {
+    const block = m[1];
+    const pick = (tag) => {
+      const t = block.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'i'));
+      return t ? stripXml(t[1]).slice(0, 300) : '';
+    };
+    const title = pick('title');
+    const link = pick('link');
+    const snippet = pick('description');
+    if (link && title) results.push({ title: title.slice(0, 200), url: link, snippet, source: 'bing' });
+  }
+  return results;
+}
+
 function dedupe(results) {
   const seen = new Set();
   const out = [];
@@ -123,18 +167,23 @@ function dedupe(results) {
 }
 
 // Main entry. `sources` can restrict backends; default runs all in parallel.
-export async function webSearch(query, { limit = 8, sources = ['github', 'duckduckgo'] } = {}) {
+// `bingApiKey` (or env.BING_SEARCH_API_KEY / env.BING_API_KEY) enables Bing API v7;
+// otherwise `bing` uses keyless Bing RSS.
+export async function webSearch(query, { limit = 8, sources = ['github', 'duckduckgo', 'bing'], bingApiKey = null } = {}, env = null) {
   const q = String(query || '').trim();
   if (!q) return { query: q, results: [], sourcesTried: [], note: 'empty query' };
   const lim = Math.max(1, Math.min(20, Number(limit) || 8));
   const wantGh = sources.includes('github');
   const wantDdg = sources.includes('duckduckgo');
+  const wantBing = sources.includes('bing');
+  const bingKey = bingApiKey || env?.BING_SEARCH_API_KEY || env?.BING_API_KEY || null;
   const tasks = [];
   if (wantGh) tasks.push(githubRepoSearch(q, lim).catch(() => []));
   if (wantDdg) {
     tasks.push(ddgInstantAnswer(q).catch(() => []));
     tasks.push(ddgHtmlSearch(q, lim).catch(() => []));
   }
+  if (wantBing) tasks.push(bingSearch(q, lim, bingKey).catch(() => []));
   const settled = await Promise.allSettled(tasks);
   let results = [];
   for (const s of settled) if (s.status === 'fulfilled') results.push(...s.value);
@@ -142,7 +191,7 @@ export async function webSearch(query, { limit = 8, sources = ['github', 'duckdu
   return {
     query: q,
     results,
-    sourcesTried: [...(wantGh ? ['github'] : []), ...(wantDdg ? ['duckduckgo'] : [])],
+    sourcesTried: [...(wantGh ? ['github'] : []), ...(wantDdg ? ['duckduckgo'] : []), ...(wantBing ? ['bing'] : [])],
     count: results.length
   };
 }

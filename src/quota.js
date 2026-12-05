@@ -1213,7 +1213,12 @@ export function estimatePayloadTokens(payload) {
 // the client sees either a wrong model or a dead socket. This trims the
 // transcript until it actually fits the candidate's context window.
 export function fitPayloadToContext(payload, maxContextTokens, opts = {}) {
-  if (!payload || !Array.isArray(payload.messages) || payload.messages.length < 3) return payload;
+  // Note: 1-2 message payloads must NOT early-return. pi-ai compaction sends
+  // [system, one giant transcript user message]; skipping the fit there
+  // shipped the raw transcript to every provider, all of which rejected it
+  // on context length, so compaction could never succeed. The turn-dropping
+  // loop below no-ops for tiny lists and the shrink pass trims the blob.
+  if (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0) return payload;
   const maxCtx = Number(maxContextTokens);
   if (!Number.isFinite(maxCtx) || maxCtx <= 0) return payload;
 
@@ -1276,7 +1281,11 @@ export function fitPayloadToContext(payload, maxContextTokens, opts = {}) {
       if (text.length < 2000) return m;
       const keep = Math.max(1200, Math.floor(text.length * ratio));
       if (keep >= text.length) return m;
-      return { ...m, content: `${text.slice(0, keep)}\n...[gateway context fit truncated ${text.length - keep} chars]...` };
+      // Keep head AND tail: for compaction transcripts the instruction and
+      // the most recent turns live at the end of the blob.
+      const headKeep = Math.ceil(keep * 0.5);
+      const tailKeep = keep - headKeep;
+      return { ...m, content: `${text.slice(0, headKeep)}\n...[gateway context fit truncated ${text.length - keep} chars]...\n${text.slice(-tailKeep)}` };
     });
     const shrunkPayload = { ...candidate, messages: shrunk };
     if (estimatePayloadTokens(shrunkPayload) < est) candidate = shrunkPayload;

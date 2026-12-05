@@ -72,6 +72,45 @@ export function computeRouteDeadlineAt(env, from = Date.now()) {
   return from + Math.min(wanted, 95000);
 }
 
+// SSE keepalive: reasoning providers (kimi, qwen-thinking, …) can pause
+// for a minute or more between chunks while "thinking". A silent socket
+// that long gets killed by the edge or the client's network stack
+// (UND_ERR_SOCKET), even though the model is healthy and merely slow.
+// Emit an SSE comment every 15s of silence to keep the connection warm;
+// parsers ignore ':' comment lines.
+export function withStreamKeepalive(body, intervalMs = 15000) {
+  if (!body || typeof body.getReader !== 'function') return body;
+  const reader = body.getReader();
+  const encoder = new TextEncoder();
+  const keepalive = encoder.encode(': keepalive\n\n');
+  let pendingRead = null;
+  let cancelled = false;
+  return new ReadableStream({
+    async pull(controller) {
+      while (!cancelled) {
+        if (!pendingRead) pendingRead = reader.read();
+        const tick = new Promise(res => setTimeout(() => res('tick'), intervalMs));
+        const result = await Promise.race([pendingRead, tick]);
+        if (result === 'tick') {
+          controller.enqueue(keepalive);
+          continue;
+        }
+        pendingRead = null;
+        if (!result || result.done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(result.value);
+        return;
+      }
+    },
+    cancel() {
+      cancelled = true;
+      reader.cancel().catch(() => {});
+    }
+  });
+}
+
 function parseRetryAfter(headers) {
   if (!headers || typeof headers.get !== 'function') return null;
   const val = headers.get('retry-after');
@@ -616,6 +655,7 @@ export async function routeChatCompletion({
             }
           }
           setSessionPin(scopedSessionKey, cand.provider, cand.model, slot.index);
+          if (res.stream && res.body) res.body = withStreamKeepalive(res.body);
           return {
             ok: true,
             group,
@@ -1032,6 +1072,7 @@ export async function routeParallelRace({ env, ctx, payload, forcedGroup = null,
     markKeyResult(winner.cand.provider, winner.slot.index, { ok: true, status: 200, latencyMs: winner.latencyMs });
     recordModelPerf(winner.cand.provider, winner.cand.model, { ok: true, latencyMs: winner.latencyMs });
     setSessionPin(sessionKey, winner.cand.provider, winner.cand.model, winner.slot.index);
+    if (winner.res.stream && winner.res.body) winner.res.body = withStreamKeepalive(winner.res.body);
     return {
       ok: true,
       group,

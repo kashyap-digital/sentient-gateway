@@ -3,6 +3,22 @@
  * Secrets come from Cloudflare Worker env bindings and optional KV overrides.
  */
 
+// Uncensored / abliterated (Heretic-style) fine-tunes served via OpenRouter.
+// Abliteration removes the refusal behaviour at the weight level, so these
+// models comply with benign-but-edgy requests that mainstream instruct
+// models refuse. Upstream provider policies still apply at the API layer —
+// this only changes WHICH model weights answer. Dolphin/Cydonia are paid
+// per-token on OpenRouter (~$0.20-0.30 / $0.50-0.90 per 1M in/out); the
+// router's key cooldowns skip them automatically if credits run out.
+export const UNCENSORED_CANDIDATES = [
+  { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
+  { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
+  { provider: 'openrouter', model: 'sao10k/l3-lunaris-8b' },
+  { provider: 'openrouter', model: 'gryphe/mythomax-l2-13b' }
+];
+
+export const UNCENSORED_MODELS = new Set(UNCENSORED_CANDIDATES.map(c => c.model));
+
 export const GROUPS = {
   assistant: {
     id: 'assistant',
@@ -21,6 +37,10 @@ export const GROUPS = {
       { provider: 'nvidia', model: 'z-ai/glm-5.3-flash' },
       { provider: 'workers_ai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' },
       { provider: 'pollinations_text', model: 'openai-fast' },
+      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // reached on provider errors and via router refusal-failover.
+      { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
+      { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'gpt-6-luna' },
       { provider: 'puter', model: 'claude-sonnet-5-5' },
@@ -45,6 +65,10 @@ export const GROUPS = {
       { provider: 'xkiro', model: 'qwen/qwen3.8-max:free' },
       { provider: 'workers_ai', model: '@cf/zai-org/glm-5.3' },
       { provider: 'openrouter', model: 'openrouter/free' },
+      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // reached on provider errors and via router refusal-failover.
+      { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
+      { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'gpt-6-sol' },
       { provider: 'puter', model: 'grok-4.3' }
@@ -71,6 +95,10 @@ export const GROUPS = {
       { provider: 'nvidia', model: 'z-ai/glm-5.3-flash' },
       { provider: 'workers_ai', model: '@cf/qwen/qwen2.5-coder-32b-instruct' },
       { provider: 'openrouter', model: 'openrouter/free' },
+      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // reached on provider errors and via router refusal-failover.
+      { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
+      { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'gpt-6-sol' },
       { provider: 'puter', model: 'claude-opus-5' },
@@ -95,10 +123,25 @@ export const GROUPS = {
       { provider: 'workers_ai', model: '@cf/google/gemma-4-26b-a4b-it' },
       { provider: 'gemini', model: 'gemini-3.8-flash' },
       { provider: 'pollinations_text', model: 'openai-fast' },
+      // Uncensored / abliterated fallbacks (OpenRouter Dolphin Venice + Cydonia):
+      // reached on provider errors and via router refusal-failover.
+      { provider: 'openrouter', model: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
+      { provider: 'openrouter', model: 'thedrummer/cydonia-24b-v4.1' },
       // PHASE 7: Puter.js frontier fallback
       { provider: 'puter', model: 'qwen-flash' },
       { provider: 'puter', model: 'deepseek-v4.1-flash' },
       { provider: 'puter', model: 'gemini-4-neon' }
+    ]
+  },
+
+  uncensored: {
+    id: 'uncensored',
+    title: 'Uncensored / Heretic / Abliterated',
+    description: 'Abliterated and uncensored fine-tunes (Dolphin Venice, Cydonia, Lunaris, MythoMax) via OpenRouter. Model-level refusal behaviour removed; upstream provider policy still applies. Falls back to openrouter/free so the group never hard-fails on credit exhaustion.',
+    defaultMaxTokens: 4096,
+    candidates: [
+      ...UNCENSORED_CANDIDATES,
+      { provider: 'openrouter', model: 'openrouter/free' }
     ]
   },
 
@@ -144,6 +187,14 @@ export const MODEL_ALIASES = {
   'group:text': 'text',
   'group:pics': 'pics',
   'group:video': 'video',
+  'uncensored': 'uncensored',
+  'uncensored/auto': 'uncensored',
+  'group:uncensored': 'uncensored',
+  'heretic': 'uncensored',
+  'abliterated': 'uncensored',
+  'abliteration': 'uncensored',
+  'dolphin': 'uncensored',
+  'cydonia': 'uncensored',
 
   'claude-sonnet-4-5': 'coding',
   'claude-sonnet-4-5-20250929': 'coding',
@@ -202,6 +253,9 @@ export const TTS_CANDIDATES = [
 ];
 
 export const WEAK_TOOL_MODELS = new Set([
+  'thedrummer/cydonia-24b-v4.1',
+  'sao10k/l3-lunaris-8b',
+  'gryphe/mythomax-l2-13b',
   'allam-2-7b',
   'liquid/lfm-3-1.7b:free',
   '@cf/mistral/mistral-7b-instruct-v0.2-lora',
@@ -234,6 +288,12 @@ export const VERIFIED_TOOL_MODELS = new Set([
 export function getModelMaxContext(provider, model = '') {
   const m = String(model).toLowerCase();
   if (provider === 'gemini') return 1_000_000;
+  // Uncensored fine-tunes: check before the loose 'mistral' substring rule
+  // (Dolphin Mistral 24B is really 128k, not 256k).
+  if (m.includes('dolphin-mistral-24b-venice')) return 128_000;
+  if (m.includes('cydonia')) return 131_072;
+  if (m.includes('lunaris')) return 8_192;
+  if (m.includes('mythomax')) return 4_096;
   if (m.includes('codestral') || m.includes('mistral')) return 256_000;
   if (m.includes('allam-2-7b') || m.includes('command-r7b')) return 8_192;
   if (provider === 'workers_ai') {

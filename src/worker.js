@@ -1432,9 +1432,9 @@ export default {
         endpoints: {
           dashboard: '/dashboard',
           chat: '/v1/chat/completions',
-          groupedChat: '/v1/group/{assistant|agent|coding|text}/chat/completions',
+          groupedChat: '/v1/group/{assistant|agent|coding|text|uncensored}/chat/completions',
           anthropicMessages: '/v1/messages',
-          groupedAnthropic: '/v1/group/{assistant|agent|coding|text}/messages',
+          groupedAnthropic: '/v1/group/{assistant|agent|coding|text|uncensored}/messages',
           pics: ['/v1/images/generations', '/v1/pics'],
           video: ['/v1/videos/generations', '/v1/videos'],
           embeddings: '/v1/embeddings',

@@ -10,7 +10,8 @@ import {
   VERIFIED_TOOL_MODELS,
   getModelMaxContext,
   getModelMaxInputTokens,
-  isVisionModel
+  isVisionModel,
+  UNCENSORED_MODELS
 } from './config.js';
 import {
   pickAvailableKeys,
@@ -71,6 +72,12 @@ export function computeRouteDeadlineAt(env, from = Date.now()) {
     : 85000;
   return from + Math.min(wanted, 95000);
 }
+
+// Strong refusal shapes only (tight on purpose: "I can't help but notice…"
+// must NOT match). Used by refusal-failover: a mainstream model that refuses
+// a benign-but-edgy request with HTTP 200 is retried on an abliterated
+// candidate queued later in the same route instead of returning the refusal.
+export const REFUSAL_RE = /\b(?:i\s+(?:can't|cannot|could not|couldn't|won't|will not|am unable to|am not able to)\s+(?:help\s+(?:with|you|that|this)|assist\s+(?:with|you|that|this)|comply|fulfill|provide|generate|write|create|complete\s+that|do\s+that)\b|i\s+must\s+(?:decline|refuse)\b|i\s+apologize,?\s+but\s+i\s+(?:can't|cannot)\b|i'?m\s+sorry,?\s+but\s+i\s+(?:can't|cannot)\b|sorry,?\s+but\s+i\s+(?:can't|cannot)\b|as\s+an\s+ai(?:\s+language\s+model)?,?\s+i\s+(?:can't|cannot|don't\s+have)\b)/i;
 
 // SSE keepalive: reasoning providers (kimi, qwen-thinking, …) can pause
 // for a minute or more between chunks while "thinking". A silent socket
@@ -611,6 +618,23 @@ export async function routeChatCompletion({
             });
             clearTimeout(retryTimer2);
             latencyMs = Date.now() - retryStart2;
+          }
+        }
+
+        // Refusal failover (server-wide uncensored routing): if a mainstream
+        // model answers HTTP 200 with a strong refusal shape AND an
+        // abliterated/uncensored candidate is still queued later in this
+        // route, retry there instead of handing the client the refusal.
+        // Non-streaming only (mid-stream detection needs buffering);
+        // abliterated candidates themselves are exempt from the check.
+        if (res.ok && !res.stream && !UNCENSORED_MODELS.has(cand.model)) {
+          const refusalText = res.json?.choices?.[0]?.message?.content;
+          if (typeof refusalText === 'string' && refusalText.length > 0 && REFUSAL_RE.test(refusalText)) {
+            const hasUncensoredLater = cappedCandidates.slice(candIdx + 1).some(c => UNCENSORED_MODELS.has(c.model));
+            if (hasUncensoredLater) {
+              attempts.push({ provider: cand.provider, model: cand.model, status: 200, recovery: 'refusal_failover' });
+              break;
+            }
           }
         }
 

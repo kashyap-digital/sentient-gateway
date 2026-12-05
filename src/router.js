@@ -174,7 +174,7 @@ export const REFUSAL_INTENT_RE = /\b(?:must|should|need\s+to|have\s+to|going\s+t
 // fail over to a compliant candidate. Buffered bytes are replayed untouched
 // for normal answers; reasoning/tool streams are passed through.
 const STREAM_PEEK_TIMEOUT = Symbol('stream-peek-timeout');
-export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16000, maxWaitMs = 2200, detectReasoningIntent = true } = {}) {
+export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 10000, maxWaitMs = 2000, detectReasoningIntent = true } = {}) {
   if (!body || typeof body.getReader !== 'function') return { refusalText: '', body };
   const reader = body.getReader();
   const chunks = [];
@@ -185,6 +185,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16
   let refusalIntent = false;
   let sawTool = false;
   let bytes = 0;
+  let lastReasoningCheck = 0;
   let done = false;
   let pendingRead = null;
   const deadline = Date.now() + maxWaitMs;
@@ -205,7 +206,10 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16
       if (typeof delta.reasoning === 'string') reasoning += delta.reasoning;
       else if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
     }
-    if (detectReasoningIntent && reasoning && REFUSAL_INTENT_RE.test(reasoning)) return 'refusal-intent';
+    if (detectReasoningIntent && reasoning.length - lastReasoningCheck >= 256) {
+      lastReasoningCheck = reasoning.length;
+      if (REFUSAL_INTENT_RE.test(reasoning)) return 'refusal-intent';
+    }
     return null;
   };
 
@@ -230,7 +234,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16
       if (isRefusalText(content, { strict: true })) break;
       // Long reasoning with no visible answer: a refusal is likely and the
       // answer is not usable for an uncensored request. Fail over instead.
-      if (reasoning.length >= 4000 && content.length === 0 && detectReasoningIntent) { refusalIntent = true; break; }
+      if (reasoning.length >= 3000 && content.length === 0 && detectReasoningIntent) { refusalIntent = true; break; }
     }
   } catch {
     // fall through with whatever was buffered
@@ -240,7 +244,7 @@ export async function peekStreamForRefusal(body, { maxChars = 500, maxBytes = 16
   // visible token is unusable for an uncensored request — fail over.
   if (!sawTool && content.length === 0 && (
     done
-    || (detectReasoningIntent && reasoning.length >= 4000)
+    || (detectReasoningIntent && reasoning.length >= 3000)
     || (reasoning.length > 0 && bytes >= maxBytes)
   )) {
     refusalIntent = true;
@@ -1002,8 +1006,8 @@ export async function routeChatCompletion({
             if (uncensoredActive && !isUncensoredModel(cand.model) && remainingMs() > 3500) {
               const peek = await peekStreamForRefusal(res.body, {
                 maxChars: 600,
-                maxBytes: 24000,
-                maxWaitMs: Math.min(2600, Math.max(700, remainingMs() - 3000)),
+                maxBytes: 12000,
+                maxWaitMs: Math.min(2000, Math.max(700, remainingMs() - 3000)),
                 detectReasoningIntent: !intent?.hasTools
               });
               if (peek.refusalText) {

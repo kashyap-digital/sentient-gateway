@@ -396,6 +396,16 @@ console.log('Redeploy with:  node ' + join(OUT, '.deploy', 'worker-bundled.js') 
 `;
 }
 
+function modalityForProvider(provider, fallback = 'chat') {
+  const proto = String(PROVIDER_META[provider]?.protocol || '');
+  if (/image/.test(proto)) return 'image';
+  if (/video/.test(proto)) return 'video';
+  if (/embed/.test(proto)) return 'embeddings';
+  if (/tts/.test(proto)) return 'tts';
+  if (/audio/.test(proto)) return 'audio';
+  return fallback;
+}
+
 function buildModelsList() {
   const created = Math.floor(Date.now() / 1000);
   const items = [];
@@ -459,8 +469,9 @@ function buildModelsList() {
   const dyn = getDynamicCatalog();
   for (const [prov, models] of Object.entries(dyn.liveProviderModels || {})) {
     if (prov === 'puter') continue; // paid (user-pays) catalog removed under free-only policy
+    const modality = modalityForProvider(prov);
     for (const m of models || []) {
-      pushModel(prov, m, { modality: 'chat' });
+      pushModel(prov, m, { modality, ...(modality === 'chat' ? {} : { max_output_tokens: 0 }) });
     }
   }
   for (const m of dyn.discoveredFreeModels?.openrouter || []) pushModel('openrouter', m, { modality: 'chat' });
@@ -1586,6 +1597,9 @@ export default {
       const modelsList = buildModelsList();
       const opencodeModels = {};
       for (const m of modelsList.data || []) {
+        // Chat pickers must only receive text/vision chat models; media and
+        // embedding models are exposed on their own endpoints.
+        if (m.modality && m.modality !== 'chat' && m.modality !== 'vision') continue;
         opencodeModels[m.id] = {
           name: m.id === 'auto' ? 'Auto Mode (Smart Gateway Router)' : `${m.id} (${m.provider_label || m.owned_by})`,
           limit: { context: m.context_length || 128000, output: m.max_output_tokens || 8192 },

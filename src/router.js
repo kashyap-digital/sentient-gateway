@@ -52,6 +52,26 @@ import {
   getQuotaSnapshot
 } from './quota.js';
 
+// Hard ceiling on time-to-first-response for one routed request.
+//
+// Cloudflare's edge closes a connection that stays silent for ~100s. A
+// failover chain of sequential 60-120s provider timeouts can exceed that
+// before the gateway ever sends a byte, so the client sees an abrupt socket
+// close (undici UND_ERR_SOCKET) instead of an HTTP error it can act on —
+// this is what killed pi-ai chat compaction ("Could not compact the chat"):
+// a huge transcript went to a reasoning model, providers stalled, and the
+// socket died mid-wait. Capping the whole route at 85s (clamped to 95s max)
+// guarantees the gateway always answers with a real HTTP response first.
+// Override with env ROUTE_DEADLINE_MS or Server Manager routeDeadlineMs.
+export function computeRouteDeadlineAt(env, from = Date.now()) {
+  const envMs = Number(env?.ROUTE_DEADLINE_MS);
+  const mgrMs = Number(getServerManagerConfig()?.routeDeadlineMs);
+  const wanted = Number.isFinite(envMs) && envMs >= 15000 ? envMs
+    : Number.isFinite(mgrMs) && mgrMs >= 15000 ? mgrMs
+    : 85000;
+  return from + Math.min(wanted, 95000);
+}
+
 function parseRetryAfter(headers) {
   if (!headers || typeof headers.get !== 'function') return null;
   const val = headers.get('retry-after');
@@ -317,10 +337,13 @@ export async function routeChatCompletion({
   forcedGroup = null,
   sessionKey = null,
   noRedact = false,
-  timeoutMs = null
+  timeoutMs = null,
+  deadlineAt = null
 }) {
   const mgr = getServerManagerConfig();
   const effectiveDefaultTimeout = Number(timeoutMs || mgr.defaultTimeoutMs || 60000);
+  const routeDeadlineAt = deadlineAt || computeRouteDeadlineAt(env);
+  const remainingMs = () => routeDeadlineAt - Date.now();
   const loopRes = mgr.loopGuardEnabled === false ? { payload, loopDetected: false } : applyLoopGuard(payload);
   const scrubRes = (noRedact || mgr.secretRedactionEnabled === false)
     ? { payload: loopRes.payload, redactedCount: 0 }
@@ -392,8 +415,14 @@ export async function routeChatCompletion({
   const effectiveTimeout = isStreamRequest ? streamTtfbBudget : effectiveDefaultTimeout;
   const cappedCandidates = orderedCandidates.slice(0, Math.min(24, Math.max(1, Number(mgr.maxCandidatesPerRequest) || 12)));
 
+  let deadlineExceeded = false;
   for (let candIdx = 0; candIdx < cappedCandidates.length; candIdx++) {
     const cand = cappedCandidates[candIdx];
+    if (remainingMs() < 4000) {
+      deadlineExceeded = true;
+      attempts.push({ provider: cand.provider, model: cand.model, skipped: 'route_deadline' });
+      break;
+    }
     if (minContextNeeded > 0 && getModelMaxContext(cand.provider, cand.model) < minContextNeeded) {
       continue;
     }
@@ -426,10 +455,13 @@ export async function routeChatCompletion({
     // (raised so reasoning finishes), while a per-provider `timeoutMs` hint can
     // still shrink it to fast-fail a known-hanging provider. Hard ceiling is
     // enforced by `controller.abort()`.
-    const candTimeout = isStreamRequest
+    const baseCandTimeout = isStreamRequest
       ? effectiveTimeout
       : Math.min(effectiveTimeout, PROVIDER_META[cand.provider]?.timeoutMs || effectiveTimeout);
+    let deadlineHit = false;
     for (let k = 0; k < maxKeysForProvider; k++) {
+      if (remainingMs() < 4000) { deadlineHit = true; deadlineExceeded = true; break; }
+      const candTimeout = Math.min(baseCandTimeout, Math.max(1000, remainingMs()));
       const slot = keySlots[k];
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), candTimeout);
@@ -492,7 +524,7 @@ export async function routeChatCompletion({
             attempts.push({ provider: cand.provider, model: cand.model, status: res.status, recovery: 'skip_non_tool_model' });
             break;
           }
-          if (!workingPayload._stripOptional || allowPolyfillRetry) {
+          if ((!workingPayload._stripOptional || allowPolyfillRetry) && remainingMs() > 4000) {
             workingPayload = {
               ...workingPayload,
               messages: perCandPayload.messages,
@@ -500,7 +532,7 @@ export async function routeChatCompletion({
               ...(allowPolyfillRetry ? { _polyfillTools: true } : {})
             };
             const retryCtrl = new AbortController();
-            const retryTimer = setTimeout(() => retryCtrl.abort(), candTimeout);
+            const retryTimer = setTimeout(() => retryCtrl.abort(), Math.min(candTimeout, Math.max(1000, remainingMs())));
             const retryStart = Date.now();
             res = await callChatProvider({
               env,
@@ -527,12 +559,12 @@ export async function routeChatCompletion({
             (hasReasoning && contentLen === 0 && !hasToolCalls) ||
             (!hasToolCalls && contentLen < 24)
           );
-          if (needsLenRecovery) {
+          if (needsLenRecovery && remainingMs() > 4000) {
             const bumped = Math.min(Math.max(Number(perCandPayload.max_tokens || 0) * 4, 2048), 8192);
             attempts.push({ provider: cand.provider, model: cand.model, recovery: 'length_truncation_retry', from: perCandPayload.max_tokens, to: bumped });
             workingPayload = { ...workingPayload, messages: perCandPayload.messages, max_tokens: bumped, _tokenRetry: true };
             const retryCtrl2 = new AbortController();
-            const retryTimer2 = setTimeout(() => retryCtrl2.abort(), candTimeout);
+            const retryTimer2 = setTimeout(() => retryCtrl2.abort(), Math.min(candTimeout, Math.max(1000, remainingMs())));
             const retryStart2 = Date.now();
             res = await callChatProvider({
               env, provider: cand.provider, model: cand.model, key: slot.key,
@@ -683,6 +715,7 @@ export async function routeChatCompletion({
         break;
       }
     }
+    if (deadlineHit) break;
   }
 
   // If every real attempt failed on context length, say so explicitly. A
@@ -705,6 +738,18 @@ export async function routeChatCompletion({
       group,
       error: `Request does not fit any available model context window (needs about ${minContextNeeded || 'unknown'} tokens). Trim the conversation or choose a longer-context model.`,
       min_context_needed: minContextNeeded || undefined,
+      attempts
+    };
+  }
+
+  if (deadlineExceeded) {
+    return {
+      ok: false,
+      status: 503,
+      type: 'gateway_upstream_unavailable',
+      code: 'upstream_timeout',
+      group,
+      error: 'Gateway exceeded its route deadline waiting for a provider first response. Retry — providers may be overloaded, or shrink the request.',
       attempts
     };
   }
@@ -925,7 +970,8 @@ export async function routeAudioTranscription({ env, formData, audioBytes, timeo
   return { ok: false, status: 503, error: 'All audio transcription providers failed.', attempts };
 }
 
-export async function routeParallelRace({ env, ctx, payload, forcedGroup = null, sessionKey = null, noRedact = false, timeoutMs = 60000 }) {
+export async function routeParallelRace({ env, ctx, payload, forcedGroup = null, sessionKey = null, noRedact = false, timeoutMs = 60000, deadlineAt = null }) {
+  const overallDeadlineAt = deadlineAt || computeRouteDeadlineAt(env);
   const loopRes = applyLoopGuard(payload);
   const scrubRes = noRedact ? { payload: loopRes.payload, redactedCount: 0 } : scrubPayloadSecrets(loopRes.payload);
   const safePayload = scrubRes.payload;
@@ -950,11 +996,12 @@ export async function routeParallelRace({ env, ctx, payload, forcedGroup = null,
   }
 
   if (racers.length < 2) {
-    return routeChatCompletion({ env, ctx, payload, forcedGroup, sessionKey, noRedact, timeoutMs });
+    return routeChatCompletion({ env, ctx, payload, forcedGroup, sessionKey, noRedact, timeoutMs, deadlineAt: overallDeadlineAt });
   }
 
+  const raceTimerMs = Math.min(timeoutMs, Math.max(1000, overallDeadlineAt - Date.now()));
   const controllers = racers.map(() => new AbortController());
-  const timers = controllers.map(c => setTimeout(() => c.abort(), timeoutMs));
+  const timers = controllers.map(c => setTimeout(() => c.abort(), raceTimerMs));
 
   const racePromises = racers.map(async ({ cand, slot }, idx) => {
     const startedAt = Date.now();
@@ -1003,7 +1050,7 @@ export async function routeParallelRace({ env, ctx, payload, forcedGroup = null,
     };
   } catch {
     timers.forEach(clearTimeout);
-    return routeChatCompletion({ env, ctx, payload, forcedGroup, sessionKey, noRedact, timeoutMs });
+    return routeChatCompletion({ env, ctx, payload, forcedGroup, sessionKey, noRedact, timeoutMs, deadlineAt: overallDeadlineAt });
   }
 }
 

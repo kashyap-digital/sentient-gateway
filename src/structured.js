@@ -1,4 +1,4 @@
-import { routeChatCompletion } from './router.js';
+import { routeChatCompletion, computeRouteDeadlineAt } from './router.js';
 
 export function extractJsonString(rawText) {
   if (typeof rawText !== 'string') return null;
@@ -46,7 +46,8 @@ function validateAgainstSchema(parsed, schema) {
   return { valid: true };
 }
 
-export async function executeStructuredJson({ env, ctx, payload, forcedGroup = null, sessionKey = null, schema = null }) {
+export async function executeStructuredJson({ env, ctx, payload, forcedGroup = null, sessionKey = null, schema = null, deadlineAt = null }) {
+  const overallDeadlineAt = deadlineAt || computeRouteDeadlineAt(env);
   const schemaText = schema ? `\nRequired JSON Schema:\n${JSON.stringify(schema)}` : '';
   const systemRule = `You MUST respond ONLY with valid JSON (no markdown fences, no commentary).${schemaText}`;
 
@@ -59,7 +60,7 @@ export async function executeStructuredJson({ env, ctx, payload, forcedGroup = n
     ]
   };
 
-  const first = await routeChatCompletion({ env, ctx, payload: enrichedPayload, forcedGroup, sessionKey });
+  const first = await routeChatCompletion({ env, ctx, payload: enrichedPayload, forcedGroup, sessionKey, deadlineAt: overallDeadlineAt });
   if (!first.ok) return first;
 
   const rawContent = first.json?.choices?.[0]?.message?.content || '';
@@ -93,7 +94,7 @@ export async function executeStructuredJson({ env, ctx, payload, forcedGroup = n
     ]
   };
 
-  const second = await routeChatCompletion({ env, ctx, payload: repairPayload, forcedGroup: 'agent', sessionKey: null });
+  const second = await routeChatCompletion({ env, ctx, payload: repairPayload, forcedGroup: 'agent', sessionKey: null, deadlineAt: overallDeadlineAt });
   if (!second.ok) return first;
 
   const repairedContent = second.json?.choices?.[0]?.message?.content || '';

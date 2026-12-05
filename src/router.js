@@ -319,7 +319,7 @@ export async function routeChatCompletion({
   timeoutMs = null
 }) {
   const mgr = getServerManagerConfig();
-  const effectiveDefaultTimeout = Number(timeoutMs || mgr.defaultTimeoutMs || 20000);
+  const effectiveDefaultTimeout = Number(timeoutMs || mgr.defaultTimeoutMs || 60000);
   const loopRes = mgr.loopGuardEnabled === false ? { payload, loopDetected: false } : applyLoopGuard(payload);
   const scrubRes = (noRedact || mgr.secretRedactionEnabled === false)
     ? { payload: loopRes.payload, redactedCount: 0 }
@@ -381,9 +381,9 @@ export async function routeChatCompletion({
     const v = Number(env?.[name]);
     return Number.isFinite(v) && v > 0 ? v : fallback;
   };
-  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', mgr.streamTtfbBaseMs || 12000);
+  const streamTtfbBase = numEnv('STREAM_TTFB_BASE_MS', mgr.streamTtfbBaseMs || 30000);
   const streamTtfbPer10k = numEnv('STREAM_TTFB_MS_PER_10K_TOKENS', 1500);
-  const streamTtfbMax = numEnv('STREAM_TTFB_MAX_MS', 25000);
+  const streamTtfbMax = numEnv('STREAM_TTFB_MAX_MS', 120000);
   const streamTtfbBudget = Math.min(
     effectiveDefaultTimeout * 2,
     Math.min(streamTtfbBase + Math.ceil(estTokens / 10000) * streamTtfbPer10k, streamTtfbMax)
@@ -421,8 +421,10 @@ export async function routeChatCompletion({
     }
 
     const maxKeysForProvider = candIdx === 0 ? Math.min(keySlots.length, 2) : 1;
-    // For streams the provider timeoutMs hint bounds full completion, not
-    // time-to-first-byte, so the payload-aware TTFB budget wins instead.
+    // Two-tier budget: `effectiveTimeout` is the generous payload-aware default
+    // (raised so reasoning finishes), while a per-provider `timeoutMs` hint can
+    // still shrink it to fast-fail a known-hanging provider. Hard ceiling is
+    // enforced by `controller.abort()`.
     const candTimeout = isStreamRequest
       ? effectiveTimeout
       : Math.min(effectiveTimeout, PROVIDER_META[cand.provider]?.timeoutMs || effectiveTimeout);
@@ -883,7 +885,7 @@ export async function routeAudioTranscription({ env, formData, audioBytes, timeo
   return { ok: false, status: 503, error: 'All audio transcription providers failed.', attempts };
 }
 
-export async function routeParallelRace({ env, ctx, payload, forcedGroup = null, sessionKey = null, noRedact = false, timeoutMs = 15000 }) {
+export async function routeParallelRace({ env, ctx, payload, forcedGroup = null, sessionKey = null, noRedact = false, timeoutMs = 60000 }) {
   const loopRes = applyLoopGuard(payload);
   const scrubRes = noRedact ? { payload: loopRes.payload, redactedCount: 0 } : scrubPayloadSecrets(loopRes.payload);
   const safePayload = scrubRes.payload;

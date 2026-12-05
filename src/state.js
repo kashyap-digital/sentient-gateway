@@ -88,8 +88,8 @@ const DEFAULT_SERVER_MANAGER = {
   disabledProviders: [],
   providerPriority: [],
   maxCandidatesPerRequest: 12,
-  defaultTimeoutMs: 20000,
-  streamTtfbBaseMs: 12000,
+  defaultTimeoutMs: 60000,
+  streamTtfbBaseMs: 30000,
   edgeCacheEnabled: true,
   semanticCacheEnabled: true,
   secretRedactionEnabled: true,
@@ -674,11 +674,11 @@ export async function updateServerManagerConfig(env, patch = {}) {
   }
   if (patch.defaultTimeoutMs !== undefined) {
     const n = Number(patch.defaultTimeoutMs);
-    if (Number.isFinite(n)) next.defaultTimeoutMs = Math.min(60000, Math.max(3000, Math.trunc(n)));
+    if (Number.isFinite(n)) next.defaultTimeoutMs = Math.min(300000, Math.max(3000, Math.trunc(n)));
   }
   if (patch.streamTtfbBaseMs !== undefined) {
     const n = Number(patch.streamTtfbBaseMs);
-    if (Number.isFinite(n)) next.streamTtfbBaseMs = Math.min(45000, Math.max(3000, Math.trunc(n)));
+    if (Number.isFinite(n)) next.streamTtfbBaseMs = Math.min(120000, Math.max(3000, Math.trunc(n)));
   }
   if (patch.globalRpmLimit !== undefined) {
     const n = Number(patch.globalRpmLimit);

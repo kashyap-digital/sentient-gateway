@@ -398,7 +398,7 @@ export function renderDashboardHTML(initialTab = 'chat') {
         <label>Global RPM Limit (0 = unlimited) / Timeout ms / Max Candidates</label>
         <div class="row">
           <input id="mgrGlobalRpm" type="number" value="0" placeholder="Global RPM" style="flex:1">
-          <input id="mgrTimeoutMs" type="number" value="20000" placeholder="Timeout ms" style="flex:1">
+          <input id="mgrTimeoutMs" type="number" value="60000" placeholder="Timeout ms" style="flex:1">
           <input id="mgrMaxCands" type="number" value="12" placeholder="Max Cands" style="flex:1">
         </div>
         <label>Global Flags (checked = active)</label>
@@ -955,7 +955,7 @@ async function loadManagerAndPipelines() {
       $('mgrDisabledProv').value = (m.disabledProviders || []).join(', ');
       $('mgrPriorityProv').value = (m.providerPriority || []).join(', ');
       $('mgrGlobalRpm').value = m.globalRpmLimit || 0;
-      $('mgrTimeoutMs').value = m.defaultTimeoutMs || 20000;
+      $('mgrTimeoutMs').value = m.defaultTimeoutMs || 60000;
       $('mgrMaxCands').value = m.maxCandidatesPerRequest || 12;
       $('mgrMaint').checked = Boolean(m.maintenanceMode);
       $('mgrForceAuto').checked = Boolean(m.forceAutoMode);
@@ -1000,7 +1000,7 @@ async function saveManagerUI() {
     verifiedToolsOnly: $('mgrVerified').checked,
     autoReasoningLow: $('mgrLowReason').checked,
     globalRpmLimit: Number($('mgrGlobalRpm').value) || 0,
-    defaultTimeoutMs: Number($('mgrTimeoutMs').value) || 20000,
+    defaultTimeoutMs: Number($('mgrTimeoutMs').value) || 60000,
     maxCandidatesPerRequest: Number($('mgrMaxCands').value) || 12,
     disabledProviders: $('mgrDisabledProv').value.split(',').map(s => s.trim()).filter(Boolean),
     providerPriority: $('mgrPriorityProv').value.split(',').map(s => s.trim()).filter(Boolean),

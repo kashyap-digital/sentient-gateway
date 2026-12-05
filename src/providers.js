@@ -1122,6 +1122,11 @@ function jsonCompletionToSSEStream(parsedJson, model, reverseMap = null, hasTool
   });
 }
 
+// Max reasoning text held back during SSE preflight for tool-bearing requests
+// before we give up waiting for content/tool_calls and commit to the client.
+// Bounds the added time-to-first-byte when a model reasons at length.
+const MAX_REASONING_HOLD_CHARS = 4000;
+
 async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName = 'upstream', opts = {}) {
   if (!upstreamReadable) {
     return { ok: false, status: 502, error: `Empty stream body from ${providerName}` };
@@ -1146,6 +1151,7 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
   let doneEmitted = false;
   let hasValidChunk = false;
   let preflightError = null;
+  let reasoningHoldChars = 0;
   const initialEvents = [];
 
   const emitFinishIfNeeded = (emitFn) => {
@@ -1222,13 +1228,23 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
           }
         }
       }
+      // Reasoning-only deltas must NOT commit a tool-bearing stream: providers
+      // such as Groq can abort with "all generated tool calls were
+      // hallucinated" AFTER emitting reasoning, and failover is only possible
+      // while nothing visible has been emitted. Hold reasoning back (bounded
+      // by MAX_REASONING_HOLD_CHARS) until real content / tool_calls arrive;
+      // without tools nothing can abort mid-flight, so reasoning streams live.
       const isSubstantive = (normalized.choices || []).some(ch => {
         const d = ch.delta || {};
-        return (typeof d.content === 'string' && d.content.length > 0)
-          || (typeof d.reasoning === 'string' && d.reasoning.length > 0)
-          || (typeof d.reasoning_content === 'string' && d.reasoning_content.length > 0)
-          || (Array.isArray(d.tool_calls) && d.tool_calls.length > 0)
-          || ch.finish_reason !== null;
+        if (typeof d.content === 'string' && d.content.length > 0) return true;
+        if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) return true;
+        if (ch.finish_reason !== null && ch.finish_reason !== undefined) return true;
+        const reasoning = (typeof d.reasoning === 'string' ? d.reasoning : '')
+          || (typeof d.reasoning_content === 'string' ? d.reasoning_content : '');
+        if (!reasoning) return false;
+        if (!opts.allowedNames?.size) return true;
+        reasoningHoldChars += reasoning.length;
+        return reasoningHoldChars > MAX_REASONING_HOLD_CHARS;
       });
       if (isSubstantive) hasValidChunk = true;
       emitFn(`data: ${JSON.stringify(normalized)}\n\n`);
@@ -1262,7 +1278,12 @@ async function verifyAndNormalizeSSEStream(upstreamReadable, model, providerName
   if (preflightError) {
     try { await reader.cancel(); } catch {}
     const msg = String(preflightError).slice(0, 220);
-    const isToolGenErr = /invalid tool generation|tool_use_failed|hallucinated unknown tool/i.test(msg);
+    // Groq/Together abort tool streams with e.g. "all generated tool calls were
+    // hallucinated. Try updating tool definitions or use `strict_tools`...".
+    // Classify these as 422 (not 502) so the router fails over to the next
+    // candidate WITHOUT cooling the key down, and so the failure feeds the
+    // tool-quarantine stats via recordToolOutcome().
+    const isToolGenErr = /invalid tool generation|tool_use_failed|hallucinated|strict_tools|failed to generate tool call|unknown tool/i.test(msg);
     return { ok: false, status: isToolGenErr ? 422 : 502, error: `${providerName} stream error: ${msg}` };
   }
 

@@ -272,7 +272,7 @@ export const PROVIDER_META = {
     bindingKey: 'AI',
     supportsTools: true,
     supportsReasoningEffort: true,
-    timeoutMs: 12000
+    timeoutMs: 60000
   },
   workers_ai_image: {
     label: 'Cloudflare Workers AI Image (FLUX)',
@@ -287,7 +287,7 @@ export const PROVIDER_META = {
     envKey: 'GROQ_KEYS',
     supportsTools: true,
     supportsReasoningEffort: true,
-    timeoutMs: 10000
+    timeoutMs: 60000
   },
   gemini: {
     label: 'Google Gemini',
@@ -295,7 +295,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     envKey: 'GEMINI_KEYS',
     supportsTools: true,
-    timeoutMs: 12000
+    timeoutMs: 60000
   },
   gemini_image: {
     label: 'Google Gemini Image',
@@ -316,7 +316,7 @@ export const PROVIDER_META = {
     envKey: 'OPENROUTER_KEYS',
     supportsTools: true,
     supportsReasoningEffort: true,
-    timeoutMs: 14000,
+    timeoutMs: 60000,
     extraHeaders: {
       'HTTP-Referer': 'https://ai-gateway.workers.dev',
       'X-Title': 'Unified AI Gateway'
@@ -336,7 +336,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://api.mistral.ai/v1',
     envKey: 'MISTRAL_KEYS',
     supportsTools: true,
-    timeoutMs: 12000
+    timeoutMs: 60000
   },
   github: {
     label: 'GitHub Models',
@@ -344,7 +344,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://models.github.ai/inference',
     envKey: 'GITHUB_KEYS',
     supportsTools: true,
-    timeoutMs: 7000
+    timeoutMs: 60000
   },
   cohere: {
     label: 'Cohere (OpenAI compat)',
@@ -352,7 +352,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://api.cohere.com/compatibility/v1',
     envKey: 'COHERE_KEYS',
     supportsTools: true,
-    timeoutMs: 12000
+    timeoutMs: 60000
   },
   xkiro: {
     label: 'Xkiro (:free pool)',
@@ -360,7 +360,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://api.xkiro.com/v1',
     envKey: 'XKIRO_KEYS',
     supportsTools: true,
-    timeoutMs: 12000
+    timeoutMs: 60000
   },
   freemodel: {
     label: 'Freemodel.in',
@@ -368,7 +368,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://freemodel.in/v1',
     envKey: 'FREEMODEL_KEYS',
     supportsTools: true,
-    timeoutMs: 12000
+    timeoutMs: 60000
   },
   anyapi: {
     label: 'Anyapi.ai',
@@ -376,7 +376,7 @@ export const PROVIDER_META = {
     baseUrl: 'https://api.anyapi.ai/v1',
     envKey: 'ANYAPI_KEYS',
     supportsTools: false,
-    timeoutMs: 7000
+    timeoutMs: 60000
   },
   puter: {
     label: 'Puter.js (User-Pays AI)',
@@ -393,7 +393,7 @@ export const PROVIDER_META = {
     envKey: null,
     keyless: true,
     supportsTools: true,
-    timeoutMs: 7000
+    timeoutMs: 60000
   },
   pollinations_image: {
     label: 'Pollinations Image (Keyless)',

@@ -11,7 +11,7 @@
 //     (env.BING_SEARCH_API_KEY / env.BING_API_KEY; Ocp-Apim-Subscription-Key).
 // Results are normalized to { title, url, snippet, source }.
 
-const UA = 'Mozilla/5.0 (compatible; SentientGateway/1.0; +https://ai-gateway.shashikantkashyap900.workers.dev)';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 SentientGateway/1.0';
 
 function decodeEntities(s) {
   return String(s || '')
@@ -135,7 +135,7 @@ async function bingSearch(query, limit, apiKey) {
 
   // 2) Keyless Bing RSS search.
   const rssUrl = `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&mkt=en-US&setlang=en-US`;
-  const xml = await fetchText(rssUrl);
+  const xml = await fetchText(rssUrl, 9000, { 'Accept': 'application/rss+xml,application/xml,text/xml,*/*' });
   if (!xml) return [];
   const results = [];
   const itemRe = /<item>([\s\S]*?)<\/item>/gi;

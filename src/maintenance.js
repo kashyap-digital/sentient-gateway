@@ -377,7 +377,8 @@ export async function runMaintenanceBots(env, ctx, { trigger = 'cron', forceBot 
   return { ran, trigger, snapshot: getMaintenanceSnapshot() };
 }
 
-export function getMaintenanceSnapshot() {
+export async function getMaintenanceSnapshot(env) {
+  await hydrateMaintenance(env);
   return {
     generatedAt: new Date().toISOString(),
     cadenceMs: BOT_CADENCE_MS,

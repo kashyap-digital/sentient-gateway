@@ -42,6 +42,9 @@ export const BOT_CADENCE_MS = {
 
 let mState = defaultState();
 let maintLoadedAt = 0;
+// True when in-memory state has changes not yet persisted (e.g. KV write
+// quota exhausted). Hydration must never clobber dirty state with stale KV.
+let maintDirty = false;
 
 function defaultState() {
   return { bots: {}, proposals: [], actions: [], autoDisabled: {} };
@@ -49,6 +52,7 @@ function defaultState() {
 
 export async function hydrateMaintenance(env) {
   if (!env?.GATEWAY_KV) return;
+  if (maintDirty) return;
   if (Date.now() - maintLoadedAt < 60_000) return;
   try {
     const raw = await env.GATEWAY_KV.get(KV_KEY, 'json');
@@ -64,7 +68,10 @@ async function persistMaintenance(env) {
   try {
     await env.GATEWAY_KV.put(KV_KEY, JSON.stringify(mState));
     maintLoadedAt = Date.now();
-  } catch {}
+    maintDirty = false;
+  } catch {
+    maintLoadedAt = Date.now(); // throttle retries; maintDirty stays true
+  }
 }
 
 function recordAction(env, action, details = {}) {
@@ -348,6 +355,7 @@ function isDue(bot) {
 
 export async function runMaintenanceBots(env, ctx, { trigger = 'cron', forceBot = null } = {}) {
   await hydrateMaintenance(env);
+  maintDirty = true;
   const ran = [];
   const want = (bot) => forceBot === 'all' || forceBot === bot || isDue(bot);
 
@@ -418,6 +426,7 @@ export async function applyMaintenanceProposal(env, proposalId) {
 
   proposal.status = 'applied';
   proposal.appliedAt = new Date().toISOString();
+  maintDirty = true;
   recordAction(env, 'apply_proposal', { proposalId: proposal.id, kind: proposal.kind, params: proposal.params });
   await persistMaintenance(env);
   return { ok: true, proposal };
@@ -429,6 +438,7 @@ export async function dismissMaintenanceProposal(env, proposalId) {
   if (!proposal) return { ok: false, error: 'proposal_not_found' };
   proposal.status = 'dismissed';
   proposal.dismissedAt = new Date().toISOString();
+  maintDirty = true;
   recordAction(env, 'dismiss_proposal', { proposalId: proposal.id, kind: proposal.kind });
   await persistMaintenance(env);
   return { ok: true, proposal };

@@ -175,6 +175,8 @@ let soulPolicies = {
 };
 let soulPlansMap = {}; // planId -> plan
 let soulAuditRing = []; // ring max 80
+let bridgeDevicesMap = {}; // deviceId -> device capability record
+let bridgeCommandsMap = {}; // cmdId -> { id, bridgeId, deviceId, command, args, riskLevel, status, result, error, createdAt, updatedAt }
 
 const DEFAULT_EVOLUTION_STATE = {
   epoch: 1,
@@ -221,6 +223,8 @@ export async function hydrateFromKV(env) {
       if (soulRaw.policies) soulPolicies = { ...soulPolicies, ...soulRaw.policies };
       if (soulRaw.plans && typeof soulRaw.plans === 'object') soulPlansMap = soulRaw.plans;
       if (Array.isArray(soulRaw.audit)) soulAuditRing = soulRaw.audit.slice(0, 80);
+      if (soulRaw.devices && typeof soulRaw.devices === 'object') bridgeDevicesMap = soulRaw.devices;
+      if (soulRaw.commands && typeof soulRaw.commands === 'object') bridgeCommandsMap = soulRaw.commands;
     }
     if (catRaw?.discoveredFreeModels) {
       dynamicCatalog = {
@@ -1745,7 +1749,8 @@ export async function ensureSoulTables(env) {
     await env.SOUL_DB.batch([
       env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_plans (id TEXT PRIMARY KEY, title TEXT, goal TEXT, status TEXT, skill_id TEXT, plan_json TEXT, created_at TEXT, updated_at TEXT)'),
       env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_audit (id TEXT PRIMARY KEY, plan_id TEXT, step_id TEXT, actor TEXT, action TEXT, risk_level INTEGER, ok INTEGER, evidence TEXT, created_at TEXT)'),
-      env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_devices (id TEXT PRIMARY KEY, alias TEXT, transport TEXT, platform TEXT, capabilities_json TEXT, permissions_json TEXT, status TEXT, last_seen_at TEXT)')
+      env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_devices (id TEXT PRIMARY KEY, alias TEXT, transport TEXT, platform TEXT, capabilities_json TEXT, permissions_json TEXT, status TEXT, last_seen_at TEXT)'),
+      env.SOUL_DB.prepare('CREATE TABLE IF NOT EXISTS soul_bridge_cmds (id TEXT PRIMARY KEY, bridge_id TEXT, device_id TEXT, command TEXT, status TEXT, cmd_json TEXT, created_at TEXT, updated_at TEXT)')
     ]);
     soulTablesReady = true;
     return true;
@@ -1766,7 +1771,9 @@ async function persistSoulKV(env) {
     await env.GATEWAY_KV.put('soul:v1', JSON.stringify({
       policies: soulPolicies,
       plans: soulPlansMap,
-      audit: soulAuditRing.slice(0, 80)
+      audit: soulAuditRing.slice(0, 80),
+      devices: bridgeDevicesMap,
+      commands: Object.fromEntries(Object.entries(bridgeCommandsMap).slice(-40))
     }));
   } catch {}
 }
@@ -1889,6 +1896,187 @@ export async function listSoulAuditEvents(env, limit = 30) {
     }
   }
   return soulAuditRing.slice(0, limit);
+}
+
+// === Phase 4 & 5: Bridge Device Capability Registry & Relay Queue ===
+
+export async function registerBridgeDevice(env, input) {
+  const id = String(input?.id || input?.deviceId || '').trim().toLowerCase().replace(/[^a-z0-9_:-]/g, '-');
+  if (!id) throw new Error('Valid device id is required');
+  const existing = bridgeDevicesMap[id] || {};
+  const now = new Date().toISOString();
+  const strArr = (v, max = 32) => Array.isArray(v) ? v.map(x => String(x || '').trim()).filter(Boolean).slice(0, max) : [];
+  const dev = {
+    id,
+    bridgeId: String(input.bridgeId || existing.bridgeId || id).slice(0, 64),
+    alias: String(input.alias || input.name || existing.alias || id).slice(0, 80),
+    platform: ['android', 'desktop', 'wearable', 'iot'].includes(input.platform) ? input.platform : (existing.platform || 'android'),
+    transport: ['ble', 'classic', 'lan_wss', 'local', 'hybrid'].includes(input.transport) ? input.transport : (existing.transport || 'ble'),
+    addressHash: input.addressHash ? String(input.addressHash).slice(0, 64) : (existing.addressHash || null),
+    paired: input.paired !== undefined ? Boolean(input.paired) : (existing.paired ?? true),
+    connected: input.connected !== undefined ? Boolean(input.connected) : (existing.connected ?? false),
+    batteryPct: input.batteryPct !== undefined ? input.batteryPct : (existing.batteryPct ?? null),
+    rssi: input.rssi !== undefined ? input.rssi : (existing.rssi ?? null),
+    supportedServices: input.supportedServices !== undefined ? strArr(input.supportedServices, 40) : (existing.supportedServices || []),
+    supportedCommands: input.supportedCommands !== undefined ? strArr(input.supportedCommands, 40) : (existing.supportedCommands || ['status']),
+    limitations: input.limitations !== undefined ? strArr(input.limitations, 20) : (existing.limitations || []),
+    permissions: input.permissions !== undefined ? strArr(input.permissions, 16) : (existing.permissions || ['read']),
+    status: input.status || (input.connected ? 'connected' : 'standby'),
+    lastSeenAt: now
+  };
+  bridgeDevicesMap[id] = dev;
+  if (await ensureSoulTables(env)) {
+    await env.SOUL_DB.prepare(
+      'INSERT OR REPLACE INTO soul_devices (id, alias, transport, platform, capabilities_json, permissions_json, status, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(
+      dev.id,
+      dev.alias,
+      dev.transport,
+      dev.platform,
+      JSON.stringify(dev),
+      JSON.stringify(dev.permissions),
+      dev.status,
+      now
+    ).run().catch(() => {});
+  }
+  await persistSoulKV(env);
+  return dev;
+}
+
+export async function listBridgeDevices(env) {
+  if (await ensureSoulTables(env)) {
+    const rows = await env.SOUL_DB.prepare('SELECT capabilities_json FROM soul_devices ORDER BY last_seen_at DESC LIMIT 60').all().catch(() => null);
+    if (rows?.results?.length) {
+      const list = [];
+      for (const r of rows.results) {
+        try {
+          const parsed = JSON.parse(r.capabilities_json);
+          bridgeDevicesMap[parsed.id] = parsed;
+          list.push(parsed);
+        } catch {}
+      }
+      if (list.length) return list;
+    }
+  }
+  return Object.values(bridgeDevicesMap).sort((a, b) => Date.parse(b.lastSeenAt || 0) - Date.parse(a.lastSeenAt || 0));
+}
+
+export async function deleteBridgeDevice(env, id) {
+  delete bridgeDevicesMap[id];
+  if (await ensureSoulTables(env)) {
+    await env.SOUL_DB.prepare('DELETE FROM soul_devices WHERE id = ?').bind(id).run().catch(() => {});
+  }
+  await persistSoulKV(env);
+  return true;
+}
+
+export async function enqueueBridgeCommand(env, { bridgeId = null, deviceId, command, args = {}, riskLevel = 2 }) {
+  const devices = await listBridgeDevices(env);
+  const dev = devices.find(d => d.id === deviceId || d.alias.toLowerCase() === String(deviceId || '').toLowerCase());
+  if (!dev) {
+    throw new Error(`Device "${deviceId}" is not paired in the SOUL Device Capability Registry.`);
+  }
+  const cmdName = String(command || '').trim();
+  if (!dev.supportedCommands?.includes(cmdName) && !dev.supportedCommands?.includes('*')) {
+    const lim = dev.limitations?.length ? ` Limitations: ${dev.limitations.join('; ')}` : '';
+    throw new Error(`Device "${dev.alias}" (${dev.transport}) does not support command "${cmdName}". Supported: ${(dev.supportedCommands || []).join(', ') || 'none'}.${lim}`);
+  }
+  const targetBridge = bridgeId || dev.bridgeId || dev.id;
+  const now = new Date().toISOString();
+  const rec = {
+    id: `bcmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    bridgeId: targetBridge,
+    deviceId: dev.id,
+    deviceAlias: dev.alias,
+    command: cmdName,
+    args: args && typeof args === 'object' ? args : {},
+    riskLevel: Number(riskLevel || 2),
+    status: 'pending',
+    ok: null,
+    evidence: null,
+    error: null,
+    createdAt: now,
+    updatedAt: now
+  };
+  bridgeCommandsMap[rec.id] = rec;
+  if (await ensureSoulTables(env)) {
+    await env.SOUL_DB.prepare(
+      'INSERT OR REPLACE INTO soul_bridge_cmds (id, bridge_id, device_id, command, status, cmd_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(rec.id, rec.bridgeId, rec.deviceId, rec.command, rec.status, JSON.stringify(rec), now, now).run().catch(() => {});
+  }
+  await persistSoulKV(env);
+  return rec;
+}
+
+export async function pollBridgeCommands(env, bridgeId) {
+  const bid = String(bridgeId || '').trim();
+  const pending = [];
+  if (await ensureSoulTables(env)) {
+    const rows = await env.SOUL_DB.prepare(
+      'SELECT cmd_json FROM soul_bridge_cmds WHERE bridge_id = ? AND status = ? ORDER BY created_at ASC LIMIT 10'
+    ).bind(bid, 'pending').all().catch(() => null);
+    for (const r of rows?.results || []) {
+      try { pending.push(JSON.parse(r.cmd_json)); } catch {}
+    }
+  } else {
+    for (const c of Object.values(bridgeCommandsMap)) {
+      if (c.bridgeId === bid && c.status === 'pending') pending.push(c);
+    }
+  }
+  for (const c of pending) {
+    c.status = 'dispatched';
+    c.updatedAt = new Date().toISOString();
+    bridgeCommandsMap[c.id] = c;
+    if (await ensureSoulTables(env)) {
+      await env.SOUL_DB.prepare(
+        'UPDATE soul_bridge_cmds SET status = ?, cmd_json = ?, updated_at = ? WHERE id = ?'
+      ).bind('dispatched', JSON.stringify(c), c.updatedAt, c.id).run().catch(() => {});
+    }
+  }
+  return pending;
+}
+
+export async function getBridgeCommand(env, cmdId) {
+  if (await ensureSoulTables(env)) {
+    const row = await env.SOUL_DB.prepare('SELECT cmd_json FROM soul_bridge_cmds WHERE id = ?').bind(cmdId).first().catch(() => null);
+    if (row?.cmd_json) {
+      try {
+        const parsed = JSON.parse(row.cmd_json);
+        bridgeCommandsMap[cmdId] = parsed;
+        return parsed;
+      } catch {}
+    }
+  }
+  return bridgeDevicesMap && bridgeCommandsMap[cmdId] ? bridgeCommandsMap[cmdId] : null;
+}
+
+export async function reportBridgeCommandResult(env, cmdId, { ok, evidence = null, error = null, deviceStateUpdate = null }) {
+  const cmd = await getBridgeCommand(env, cmdId);
+  if (!cmd) throw new Error(`Bridge command not found: ${cmdId}`);
+  cmd.ok = Boolean(ok);
+  cmd.status = cmd.ok ? 'verified' : 'failed';
+  cmd.evidence = evidence ? String(evidence).slice(0, 600) : null;
+  cmd.error = error ? String(error).slice(0, 400) : null;
+  cmd.updatedAt = new Date().toISOString();
+  bridgeCommandsMap[cmd.id] = cmd;
+
+  if (await ensureSoulTables(env)) {
+    await env.SOUL_DB.prepare(
+      'UPDATE soul_bridge_cmds SET status = ?, cmd_json = ?, updated_at = ? WHERE id = ?'
+    ).bind(cmd.status, JSON.stringify(cmd), cmd.updatedAt, cmd.id).run().catch(() => {});
+  }
+  if (deviceStateUpdate && typeof deviceStateUpdate === 'object') {
+    await registerBridgeDevice(env, { id: cmd.deviceId, ...deviceStateUpdate }).catch(() => {});
+  }
+  await recordSoulAuditEvent(env, {
+    actor: `bridge:${cmd.bridgeId}`,
+    action: `device:${cmd.command}`,
+    riskLevel: cmd.riskLevel || 2,
+    ok: cmd.ok,
+    evidence: cmd.evidence || cmd.error || cmd.status
+  });
+  await persistSoulKV(env);
+  return cmd;
 }
 
 // PHASE 1: Re-export quota functions for router access

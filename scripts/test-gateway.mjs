@@ -1484,6 +1484,79 @@ async function run() {
     console.log(`✓ SOUL Agentic DAG Engine [plan=${planId}, L3 pause->approve->verified, d1=${runsJ.d1Bound}]`);
   }
 
+  // 49. Phase 4: Local Bridge Relay & Bluetooth Device Capability Registry
+  {
+    const testBridgeId = 'ci-android-bridge';
+    const testBleId = 'ci-ble-headphones';
+    try {
+      const regRes = await api('/v1/bridge/register', {
+        body: {
+          id: testBridgeId,
+          alias: 'CI Phone Bridge',
+          platform: 'android',
+          transport: 'hybrid',
+          connected: true,
+          supportedCommands: ['ble_scan', 'paired_list'],
+          peripherals: [
+            {
+              id: testBleId,
+              alias: 'WH-1000XM5 CI',
+              platform: 'android',
+              transport: 'ble',
+              connected: false,
+              batteryPct: 84,
+              supportedServices: ['0000180f-0000-1000-8000-00805f9b34fb'],
+              supportedCommands: ['status', 'gatt_read', 'connect', 'disconnect'],
+              limitations: ['Proprietary Sony ANC level requires vendor app; BLE battery + A2DP status only']
+            }
+          ]
+        }
+      });
+      assert.equal(regRes.status, 200);
+
+      // Unsupported command must fail honestly with device limitation explanation
+      const badCmd = await api('/v1/bridge/command', {
+        body: { deviceId: testBleId, command: 'flash_firmware' }
+      });
+      assert.equal(badCmd.status, 400);
+      const badJ = await badCmd.json();
+      assert.ok(String(badJ.error?.message || '').includes('does not support command'));
+
+      // Supported command queues -> poll -> verified result -> device state updated
+      const okCmd = await api('/v1/bridge/command', {
+        body: { deviceId: testBleId, command: 'connect' }
+      });
+      assert.equal(okCmd.status, 200);
+      const cmdId = (await okCmd.json()).command?.id;
+      assert.ok(cmdId, 'Expected queued bridge command id');
+
+      const pollRes = await api(`/v1/bridge/poll?bridgeId=${encodeURIComponent(testBridgeId)}`);
+      assert.equal(pollRes.status, 200);
+      const pollJ = await pollRes.json();
+      assert.ok((pollJ.commands || []).some(c => c.id === cmdId), 'Bridge should receive dispatched command');
+
+      const repRes = await api('/v1/bridge/result', {
+        body: {
+          cmdId,
+          ok: true,
+          evidence: 'BluetoothProfile.A2DP connected to WH-1000XM5 CI',
+          deviceStateUpdate: { connected: true, status: 'connected', batteryPct: 83 }
+        }
+      });
+      assert.equal(repRes.status, 200);
+      assert.equal((await repRes.json()).command?.status, 'verified');
+
+      const devList = await api('/v1/bridge/devices').then(r => r.json());
+      const bleDev = (devList.devices || []).find(d => d.id === testBleId);
+      assert.equal(bleDev?.connected, true);
+
+      console.log(`✓ Local Bridge & Device Capability Registry [ble=${testBleId}, capCheck=OK, cmd=${cmdId}->verified]`);
+    } finally {
+      await api(`/v1/bridge/devices/${testBridgeId}`, { method: 'DELETE' }).catch(() => {});
+      await api(`/v1/bridge/devices/${testBleId}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
   console.log('\nAll gateway checks passed!');
 }
 

@@ -36,7 +36,10 @@ import {
   getSoulPolicyConfig,
   saveSoulPlan,
   getSoulPlan,
-  recordSoulAuditEvent
+  recordSoulAuditEvent,
+  listBridgeDevices,
+  enqueueBridgeCommand,
+  getBridgeCommand
 } from './state.js';
 import { fetchExternalResearchChannel } from './sync.js';
 import { sendAlertNow } from './alerts.js';
@@ -118,6 +121,30 @@ const BUILTIN_AGENT_TOOLS = [
           input: { type: 'string' }
         },
         required: ['pipelineId', 'input']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'bridge_list_devices',
+      description: 'Inspect registered Android/Desktop Local Bridges and paired Bluetooth/hardware devices, supported commands, connection state, and limitations.',
+      parameters: { type: 'object', properties: {} }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'bridge_device_command',
+      description: 'Execute an authorized command on a paired device via Android or Desktop Local Bridge (only supports commands listed in device supportedCommands).',
+      parameters: {
+        type: 'object',
+        properties: {
+          deviceId: { type: 'string', description: 'Paired device id or alias' },
+          command: { type: 'string', description: 'Supported command e.g. status, ble_scan, gatt_read, connect, disconnect, transfer_file' },
+          args: { type: 'object', description: 'Optional command arguments' }
+        },
+        required: ['deviceId', 'command']
       }
     }
   }
@@ -205,6 +232,40 @@ async function executeAgentTool(env, ctx, name, args, remoteToolMap) {
   if (name === 'gateway_run_pipeline_step') {
     const res = await runSmartPipeline({ env, ctx, pipelineOrId: String(args?.pipelineId || ''), input: String(args?.input || '') });
     return JSON.stringify({ ok: res.ok, output: res.output || res.error, durationMs: res.durationMs });
+  }
+  if (name === 'bridge_list_devices') {
+    const devices = await listBridgeDevices(env);
+    return JSON.stringify({ ok: true, count: devices.length, devices });
+  }
+  if (name === 'bridge_device_command') {
+    const cmd = await enqueueBridgeCommand(env, {
+      deviceId: args?.deviceId,
+      command: args?.command,
+      args: args?.args || {},
+      riskLevel: /\b(delete|wipe|transfer|send)\b/i.test(String(args?.command || '')) ? 3 : 2
+    });
+    // Wait up to 3.5s for online Local Bridge to poll & confirm real hardware execution
+    for (let i = 0; i < 7; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      const cur = await getBridgeCommand(env, cmd.id);
+      if (cur && (cur.status === 'verified' || cur.status === 'failed')) {
+        return JSON.stringify({
+          ok: cur.ok,
+          verified: cur.status === 'verified',
+          cmdId: cur.id,
+          status: cur.status,
+          evidence: cur.evidence,
+          error: cur.error
+        });
+      }
+    }
+    return JSON.stringify({
+      ok: false,
+      queued: true,
+      verified: false,
+      cmdId: cmd.id,
+      error: 'Command queued for Local Bridge, awaiting device confirmation (Local Bridge did not acknowledge within 3.5s).'
+    });
   }
 
   const remote = remoteToolMap.get(name);
@@ -1326,9 +1387,11 @@ const BUILTIN_TOOL_RISK = {
   gateway_status: 1,
   web_fetch: 1,
   gateway_list_schedules: 1,
+  bridge_list_devices: 1,
   llm_reason: 1,
   generate_image: 2,
-  gateway_run_pipeline_step: 2
+  gateway_run_pipeline_step: 2,
+  bridge_device_command: 2
 };
 
 function classifySoulRiskLevel(toolName, hintLevel, remoteToolMap, policyCfg, skill) {

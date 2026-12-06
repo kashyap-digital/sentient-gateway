@@ -67,7 +67,14 @@ import {
   saveSoulPolicyConfig,
   getSoulPlan,
   listSoulPlans,
-  listSoulAuditEvents
+  listSoulAuditEvents,
+  registerBridgeDevice,
+  listBridgeDevices,
+  deleteBridgeDevice,
+  enqueueBridgeCommand,
+  pollBridgeCommands,
+  getBridgeCommand,
+  reportBridgeCommandResult
 } from './state.js';
 import {
   anthropicToOpenAI,
@@ -2490,6 +2497,73 @@ export default {
     if (request.method === 'POST' && soulCanMatch) {
       const plan = await cancelSoulPlan({ env, planId: soulCanMatch[1] });
       return plan ? jsonResponse({ ok: true, plan }) : jsonResponse({ error: { message: 'Plan not found' } }, 404);
+    }
+
+    // Phase 4 & 5: Local Bridge Relay & Device Capability Registry (Android Bluetooth / Desktop)
+    if (request.method === 'GET' && path === '/v1/bridge/devices') {
+      const devices = await listBridgeDevices(env);
+      return jsonResponse({ ok: true, devices });
+    }
+    if (request.method === 'POST' && path === '/v1/bridge/register') {
+      let body = {};
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      try {
+        const mainDev = await registerBridgeDevice(env, body);
+        const peripherals = [];
+        for (const p of (Array.isArray(body?.peripherals) ? body.peripherals.slice(0, 30) : [])) {
+          peripherals.push(await registerBridgeDevice(env, { ...p, bridgeId: mainDev.bridgeId || mainDev.id }));
+        }
+        return jsonResponse({ ok: true, device: mainDev, peripheralsCount: peripherals.length });
+      } catch (err) {
+        return jsonResponse({ error: { message: err?.message || 'Register failed' } }, 400);
+      }
+    }
+    const delBrMatch = path.match(/^\/v1\/bridge\/devices\/([a-zA-Z0-9_:-]+)$/);
+    if (request.method === 'DELETE' && delBrMatch) {
+      await deleteBridgeDevice(env, delBrMatch[1]);
+      return jsonResponse({ ok: true });
+    }
+    if (request.method === 'POST' && path === '/v1/bridge/command') {
+      let body = {};
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      try {
+        const cmd = await enqueueBridgeCommand(env, {
+          bridgeId: body.bridgeId || null,
+          deviceId: body.deviceId || body.alias,
+          command: body.command,
+          args: body.args || {},
+          riskLevel: Number(body.riskLevel || 2)
+        });
+        return jsonResponse({ ok: true, command: cmd });
+      } catch (err) {
+        return jsonResponse({ error: { message: err?.message || 'Bridge command rejected' } }, 400);
+      }
+    }
+    if (request.method === 'GET' && path === '/v1/bridge/poll') {
+      const bridgeId = url.searchParams.get('bridgeId') || '';
+      if (!bridgeId) return jsonResponse({ error: { message: 'bridgeId query param required' } }, 400);
+      const commands = await pollBridgeCommands(env, bridgeId);
+      return jsonResponse({ ok: true, commands });
+    }
+    if (request.method === 'POST' && path === '/v1/bridge/result') {
+      let body = {};
+      try { body = await request.json(); } catch { return jsonResponse({ error: { message: 'Invalid JSON' } }, 400); }
+      try {
+        const updated = await reportBridgeCommandResult(env, body.cmdId || body.id, {
+          ok: body.ok !== false,
+          evidence: body.evidence || null,
+          error: body.error || null,
+          deviceStateUpdate: body.deviceStateUpdate || null
+        });
+        return jsonResponse({ ok: true, command: updated });
+      } catch (err) {
+        return jsonResponse({ error: { message: err?.message || 'Result report failed' } }, 400);
+      }
+    }
+    const brCmdMatch = path.match(/^\/v1\/bridge\/commands\/([a-zA-Z0-9_-]+)$/);
+    if (request.method === 'GET' && brCmdMatch) {
+      const cmd = await getBridgeCommand(env, brCmdMatch[1]);
+      return cmd ? jsonResponse({ ok: true, command: cmd }) : jsonResponse({ error: { message: 'Command not found' } }, 404);
     }
 
     if (request.method === 'POST' && path === '/v1/agent/run') {
